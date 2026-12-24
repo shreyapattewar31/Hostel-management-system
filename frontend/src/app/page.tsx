@@ -5,6 +5,9 @@ import { Building2, KeyRound, ShieldCheck, Smartphone } from "lucide-react";
 import { apiFetch, AuthUser, clearSession, loadSession, OrganisationInfo, saveSession } from "@/lib/api";
 import { AppShell } from "@/components/AppShell";
 
+const DEMO_AUTH_ENABLED =
+  process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_ENABLE_DEMO_AUTH === "true";
+
 const DEMO_ROLES = [
   { label: "Owner", sub: "Sunrise Stays PG (All Hostels)", phone: "9820011223", color: "border-indigo-200 hover:bg-indigo-50" },
   { label: "Warden", sub: "Kothrud Boys PG (Assigned)", phone: "9820011224", color: "border-emerald-200 hover:bg-emerald-50" },
@@ -20,8 +23,9 @@ export default function HomePage() {
   const [ready, setReady] = useState(false);
 
   const [mode, setMode] = useState<"otp" | "signup">("otp");
-  const [phone, setPhone] = useState("9820011223");
-  const [otp, setOtp] = useState("123456");
+  const [phone, setPhone] = useState("");
+  const [otp, setOtp] = useState("");
+  const [otpSentMsg, setOtpSentMsg] = useState("");
   const [signup, setSignup] = useState({
     orgName: "",
     ownerName: "",
@@ -42,7 +46,24 @@ export default function HomePage() {
     setReady(true);
   }, []);
 
-  const loginWithOtp = async (targetPhone: string, targetOtp = "123456") => {
+  const requestOtp = async (targetPhone: string) => {
+    setError("");
+    setOtpSentMsg("");
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ message: string }>("/auth/request-otp", {
+        method: "POST",
+        body: JSON.stringify({ phone: targetPhone, purpose: "login" }),
+      });
+      setOtpSentMsg(data.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not request OTP");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loginWithOtp = async (targetPhone: string, targetOtp: string) => {
     setError("");
     setBusy(true);
     try {
@@ -50,7 +71,7 @@ export default function HomePage() {
         "/auth/verify-otp",
         {
           method: "POST",
-          body: JSON.stringify({ phone: targetPhone, otp: targetOtp }),
+          body: JSON.stringify({ phone: targetPhone, otp: targetOtp, purpose: "login" }),
         }
       );
       saveSession(data.token, data.user, data.organisation);
@@ -158,32 +179,41 @@ export default function HomePage() {
                   <input required className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={phone} onChange={(e) => setPhone(e.target.value)} />
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-slate-700">OTP (use 123456 in dev mode)</label>
-                  <input required className="w-full mt-1 px-3 py-2 border rounded-lg text-sm font-mono tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value)} />
+                  <label className="text-xs font-medium text-slate-700">OTP</label>
+                  <div className="flex gap-2 mt-1">
+                    <input required placeholder="6-digit OTP" className="flex-1 px-3 py-2 border rounded-lg text-sm font-mono tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value)} />
+                    <button type="button" disabled={busy || !phone} onClick={() => requestOtp(phone)} className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap">
+                      Send OTP
+                    </button>
+                  </div>
+                  {otpSentMsg && <p className="text-[11px] text-emerald-700 mt-1">{otpSentMsg}</p>}
                 </div>
                 <button disabled={busy} type="submit" className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold">
                   {busy ? "Signing in..." : "Sign In"}
                 </button>
               </form>
 
-              <div className="border-t pt-4">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2.5">
-                  One-Click Demo Role Switcher
+              {DEMO_AUTH_ENABLED && (
+                <div className="border-t pt-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2.5">
+                    Demo Accounts (Dev Only)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {DEMO_ROLES.map((r) => (
+                      <button
+                        key={r.phone}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setPhone(r.phone)}
+                        className={`text-left p-2.5 rounded-lg border transition ${r.color}`}
+                      >
+                        <div className="text-xs font-bold text-slate-900">{r.label}</div>
+                        <div className="text-[10px] text-slate-500 truncate">{r.sub}</div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {DEMO_ROLES.map((r) => (
-                    <button
-                      key={r.phone}
-                      disabled={busy}
-                      onClick={() => loginWithOtp(r.phone, "123456")}
-                      className={`text-left p-2.5 rounded-lg border transition ${r.color}`}
-                    >
-                      <div className="text-xs font-bold text-slate-900">{r.label}</div>
-                      <div className="text-[10px] text-slate-500 truncate">{r.sub}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              )}
             </>
           ) : (
             <form onSubmit={handleSignup} className="space-y-3">

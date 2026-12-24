@@ -1,8 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Bell, Calendar, CreditCard, QrCode, Utensils } from "lucide-react";
-import { apiFetch, formatDate, formatINR, AuthUser } from "@/lib/api";
+import { apiFetch, formatDate, formatINR, formatDateTime, AuthUser } from "@/lib/api";
+
+declare global {
+  interface Window {
+    Razorpay?: any;
+  }
+}
+
+interface Receipt {
+  _id: string;
+  receiptNumber: string;
+  amountPaise: number;
+  mode: string;
+  paidAt: string;
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
+  status: string;
+  allocations: Array<{ invoice?: { invoiceNumber: string; period: string; totalPaise: number; paidPaise: number; status: string } | null }>;
+}
 
 export function ResidentPortalView({ user }: { user: AuthUser }) {
   const [profile, setProfile] = useState<Record<string, unknown> | null>(null);
@@ -10,22 +28,28 @@ export function ResidentPortalView({ user }: { user: AuthUser }) {
   const [complaints, setComplaints] = useState<Array<{ _id: string; title: string; category: string; status: string }>>([]);
   const [leaves, setLeaves] = useState<Array<{ _id: string; from: string; to: string; reason: string; status: string }>>([]);
   const [notices, setNotices] = useState<Array<{ _id: string; title: string; body: string; createdAt: string }>>([]);
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [msg, setMsg] = useState("");
   const [compTitle, setCompTitle] = useState("");
   const [compCat, setCompCat] = useState("wifi");
   const [leaveForm, setLeaveForm] = useState({ from: "", to: "", reason: "" });
+  const [payingId, setPayingId] = useState<string | null>(null);
+  const [paymentBusy, setPaymentBusy] = useState(false);
+  const scriptPromise = useRef<Promise<void> | null>(null);
 
   const load = () => {
     Promise.all([
       apiFetch<{ residents: Array<Record<string, unknown>> }>("/residents"),
       apiFetch<{ invoices: typeof invoices }>("/invoices"),
+      apiFetch<{ payments: Receipt[] }>("/payments"),
       apiFetch<{ complaints: typeof complaints }>("/complaints"),
       apiFetch<{ leaves: typeof leaves }>("/leaves"),
       apiFetch<{ notices: typeof notices }>("/notices"),
     ])
-      .then(([r, i, c, l, n]) => {
+      .then(([r, i, p, c, l, n]) => {
         setProfile(r.residents?.[0] || null);
         setInvoices(i.invoices || []);
+        setReceipts(p.payments || []);
         setComplaints(c.complaints || []);
         setLeaves(l.leaves || []);
         setNotices(n.notices || []);
@@ -38,6 +62,104 @@ export function ResidentPortalView({ user }: { user: AuthUser }) {
   }, []);
 
   const hostelId = (profile?.hostelId as { _id?: string })?._id || user.hostelIds?.[0] || "";
+
+  const loadRazorpayScript = () => {
+    if (typeof window === "undefined") return Promise.reject(new Error("Razorpay Checkout requires a browser"));
+    if (window.Razorpay) return Promise.resolve();
+    if (!scriptPromise.current) {
+      scriptPromise.current = new Promise((resolve, reject) => {
+        const existing = document.querySelector<HTMLScriptElement>(
+          'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+        );
+        if (existing) {
+          existing.addEventListener("load", () => resolve(), { once: true });
+          existing.addEventListener("error", () => reject(new Error("Could not load Razorpay Checkout")), { once: true });
+          return;
+        }
+        const script = document.createElement("script");
+        script.src = "https://checkout.razorpay.com/v1/checkout.js";
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error("Could not load Razorpay Checkout"));
+        document.body.appendChild(script);
+      });
+    }
+    return scriptPromise.current;
+  };
+
+  const payNow = async (inv: { _id: string; totalPaise: number; paidPaise: number }) => {
+    if (paymentBusy) return;
+    setPayingId(inv._id);
+    setPaymentBusy(true);
+    setMsg("Opening Razorpay Checkout...");
+    try {
+      await loadRazorpayScript();
+      if (!window.Razorpay) throw new Error("Razorpay Checkout is unavailable");
+
+      const order = await apiFetch<{
+        orderId: string;
+        amountPaise: number;
+        currency: string;
+        keyId: string;
+        description: string;
+        prefill: { name: string; contact: string; email?: string };
+      }>("/payments/create-order", {
+        method: "POST",
+        body: JSON.stringify({ invoiceId: inv._id }),
+      });
+
+      const rzp = new window.Razorpay({
+        key: order.keyId,
+        order_id: order.orderId,
+        amount: order.amountPaise,
+        currency: order.currency,
+        name: "Hostel Management",
+        description: order.description,
+        prefill: order.prefill,
+        notes: { invoiceId: inv._id },
+        theme: { color: "#4f46e5" },
+        modal: {
+          ondismiss: () => {
+            setMsg("Payment cancelled or closed. No balance was updated.");
+            setPayingId(null);
+            setPaymentBusy(false);
+          },
+        },
+        handler: async (response: any) => {
+          setMsg("Verifying payment with server...");
+          setPaymentBusy(true);
+          try {
+            const result = await apiFetch<{ receiptNumber: string }>("/payments/verify", {
+              method: "POST",
+              body: JSON.stringify({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
+            setMsg(`Payment successful. Receipt ${result.receiptNumber} issued.`);
+            await load();
+          } catch (err) {
+            setMsg(err instanceof Error ? err.message : "Payment verification failed");
+          } finally {
+            setPayingId(null);
+            setPaymentBusy(false);
+          }
+        },
+      });
+
+      rzp.on("payment.failed", () => {
+        setMsg("Payment failed. No balance was updated.");
+        setPayingId(null);
+        setPaymentBusy(false);
+      });
+      rzp.open();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Could not start payment");
+      setPayingId(null);
+      setPaymentBusy(false);
+    }
+  };
 
   const raiseComplaint = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -71,25 +193,6 @@ export function ResidentPortalView({ user }: { user: AuthUser }) {
       load();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Failed");
-    }
-  };
-
-  const payNow = async (inv: { totalPaise: number; paidPaise: number }) => {
-    const due = (inv.totalPaise - inv.paidPaise) / 100;
-    try {
-      await apiFetch("/payments", {
-        method: "POST",
-        body: JSON.stringify({
-          residentId: user.residentId,
-          amountRupees: due,
-          mode: "upi",
-          reference: `UPI-APP-${Date.now().toString(36).toUpperCase()}`,
-        }),
-      });
-      setMsg("Payment successful! Receipt issued.");
-      load();
-    } catch (err) {
-      setMsg(err instanceof Error ? err.message : "Payment failed");
     }
   };
 
@@ -143,8 +246,12 @@ export function ResidentPortalView({ user }: { user: AuthUser }) {
                   </div>
                 </div>
                 {due > 0 ? (
-                  <button onClick={() => payNow(inv)} className="px-3.5 py-1.5 bg-indigo-600 text-white text-xs font-semibold rounded-lg">
-                    Pay {formatINR(due)}
+                  <button
+                    onClick={() => payNow(inv)}
+                    disabled={payingId === inv._id || paymentBusy}
+                    className="px-3.5 py-1.5 bg-indigo-600 text-white text-xs font-semibold rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {payingId === inv._id || paymentBusy ? "Processing..." : `Pay ${formatINR(due)}`}
                   </button>
                 ) : (
                   <span className="px-2.5 py-1 bg-emerald-50 text-emerald-700 text-xs font-semibold rounded-full">Paid</span>
@@ -153,6 +260,43 @@ export function ResidentPortalView({ user }: { user: AuthUser }) {
             );
           })}
         </div>
+      </div>
+
+      {/* Payment Receipts */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+        <h3 className="font-bold text-slate-900 text-sm mb-3 flex items-center gap-2">
+          <Calendar className="w-4 h-4 text-indigo-600" /> Payment Receipts
+        </h3>
+        {receipts.length === 0 ? (
+          <p className="text-xs text-slate-500">No payments received yet.</p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {receipts.map((receipt) => (
+              <div key={receipt._id} className="py-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-semibold">{receipt.receiptNumber}</div>
+                    <div className="text-xs text-slate-500">
+                      {formatDateTime(receipt.paidAt)} · {formatINR(receipt.amountPaise)} · {receipt.mode.toUpperCase()}
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 bg-emerald-50 text-emerald-700 text-xs font-semibold rounded-full">
+                    {receipt.status}
+                  </span>
+                </div>
+                <div className="mt-1 text-xs text-slate-600">
+                  {receipt.allocations
+                    .map((allocation) => allocation.invoice?.invoiceNumber)
+                    .filter(Boolean)
+                    .join(", ")}
+                  {receipt.razorpayPaymentId && (
+                    <span className="ml-2 font-mono text-slate-500">{receipt.razorpayPaymentId}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Meal Opt-out */}

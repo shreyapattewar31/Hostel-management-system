@@ -3,18 +3,34 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { Organisation, Plan, User, Hostel } from "../models";
 import { requireAuth, signToken } from "../middleware/auth";
+import { env } from "../config/env";
 import { asyncHandler } from "../utils/helpers";
 import { logAudit } from "../utils/audit";
+import {
+  checkOtpRequestRateLimit,
+  checkOtpVerifyRateLimit,
+  createOtpChallenge,
+  normalizePhone,
+  verifyOtpChallenge,
+} from "../utils/otp";
 
 const router = Router();
 
-// In-memory OTP store for Release 1 dev/demo (fixed 123456 accepted for demo accounts)
-const otpStore = new Map<string, { code: string; expiresAt: number }>();
+const phoneSchema = z
+  .string()
+  .trim()
+  .regex(/^\+?[0-9]{10,15}$/, "Enter a valid mobile number (10-15 digits)");
 
-/* Public list of demo phones for quick login UI */
+const purposeSchema = z.enum(["login", "signup", "password_reset"]).default("login");
+
+/* Disabled in production and unless ENABLE_DEMO_AUTH=true in dev/test */
 router.get(
   "/demo-accounts",
   asyncHandler(async (_req, res) => {
+    if (!env.enableDemoAuth) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
     const users = await User.find({ active: true })
       .populate("orgId", "name subscriptionStatus")
       .select("name phone role orgId")
@@ -25,42 +41,63 @@ router.get(
   })
 );
 
-/* Request OTP (rate-limited at server mount) */
+/* Request OTP (IP rate-limited at app mount + per-phone rate-limited here) */
 router.post(
   "/request-otp",
   asyncHandler(async (req, res) => {
-    const schema = z.object({ phone: z.string().min(8).max(15) });
-    const { phone } = schema.parse(req.body);
-    const code = "123456"; // Deterministic for local testing
-    otpStore.set(phone, { code, expiresAt: Date.now() + 5 * 60 * 1000 });
+    const schema = z.object({
+      phone: phoneSchema,
+      purpose: purposeSchema,
+    });
+    const { phone: rawPhone, purpose } = schema.parse(req.body);
+    const phone = normalizePhone(rawPhone);
+
+    if (!checkOtpRequestRateLimit(phone)) {
+      res.status(429).json({
+        error: "Too many OTP requests for this mobile number. Please wait before trying again.",
+      });
+      return;
+    }
+
+    const { expiresInSeconds } = createOtpChallenge(phone, purpose);
     res.json({
-      message: "OTP sent successfully (use 123456 in dev mode)",
+      message: "OTP challenge created. SMS/WhatsApp delivery requires provider configuration.",
       phone,
-      expiresInSeconds: 300,
+      purpose,
+      expiresInSeconds,
     });
   })
 );
 
-/* Verify OTP & Sign In (ORG-1, ORG-3) */
+/* Verify OTP & Sign In (ORG-1, ORG-3) — strictly no hardcoded OTP bypass */
 router.post(
   "/verify-otp",
   asyncHandler(async (req, res) => {
     const schema = z.object({
-      phone: z.string().min(8).max(15),
-      otp: z.string().length(6),
-      roleHint: z.string().optional(),
+      phone: phoneSchema,
+      otp: z.string().regex(/^[0-9]{6}$/, "OTP must be a 6-digit code"),
+      purpose: purposeSchema,
     });
-    const { phone, otp } = schema.parse(req.body);
+    const { phone: rawPhone, otp, purpose } = schema.parse(req.body);
+    const phone = normalizePhone(rawPhone);
 
-    const record = otpStore.get(phone);
-    if (otp !== "123456" && (!record || record.code !== otp || record.expiresAt < Date.now())) {
-      res.status(401).json({ error: "Invalid or expired OTP" });
+    if (!checkOtpVerifyRateLimit(phone)) {
+      res.status(429).json({
+        error: "Too many OTP verification attempts for this mobile number. Please wait.",
+      });
+      return;
+    }
+
+    const verification = verifyOtpChallenge(phone, purpose, otp);
+    if (!verification.ok) {
+      const status = verification.code === "MAX_ATTEMPTS_EXCEEDED" ? 429 : 401;
+      res.status(status).json({ error: verification.error, code: verification.code });
       return;
     }
 
     const user = await User.findOne({ phone, active: true }).lean();
     if (!user) {
-      res.status(404).json({ error: "No account found with this mobile number" });
+      res.status(404).json({ error: "No active account found with this mobile number" });
       return;
     }
 
@@ -100,10 +137,11 @@ router.post(
   "/login",
   asyncHandler(async (req, res) => {
     const schema = z.object({
-      phone: z.string().min(8).max(15),
+      phone: phoneSchema,
       password: z.string().min(4),
     });
-    const { phone, password } = schema.parse(req.body);
+    const { phone: rawPhone, password } = schema.parse(req.body);
+    const phone = normalizePhone(rawPhone);
 
     const user = await User.findOne({ phone, active: true });
     if (!user || !user.passwordHash) {
@@ -155,15 +193,16 @@ router.post(
     const schema = z.object({
       orgName: z.string().min(2).max(100),
       ownerName: z.string().min(2).max(100),
-      phone: z.string().min(8).max(15),
+      phone: phoneSchema,
       email: z.string().email().optional(),
       password: z.string().min(6),
       city: z.string().min(2).max(60),
       firstHostelName: z.string().min(2).max(100),
     });
     const data = schema.parse(req.body);
+    const phone = normalizePhone(data.phone);
 
-    const existing = await User.findOne({ phone: data.phone });
+    const existing = await User.findOne({ phone });
     if (existing) {
       res.status(409).json({ error: "Phone number is already registered" });
       return;
@@ -184,15 +223,16 @@ router.post(
       planId: trialPlan._id,
       subscriptionStatus: "trial",
       renewsAt,
-      contactPhone: data.phone,
+      contactPhone: phone,
       contactEmail: data.email,
       city: data.city,
     });
 
-    const hostelCode = data.firstHostelName
-      .replace(/[^a-zA-Z0-9]/g, "")
-      .slice(0, 3)
-      .toUpperCase() || "HST";
+    const hostelCode =
+      data.firstHostelName
+        .replace(/[^a-zA-Z0-9]/g, "")
+        .slice(0, 3)
+        .toUpperCase() || "HST";
 
     const hostel = await Hostel.create({
       orgId: org._id,
@@ -207,7 +247,7 @@ router.post(
     const owner = await User.create({
       orgId: org._id,
       name: data.ownerName,
-      phone: data.phone,
+      phone,
       email: data.email,
       passwordHash,
       role: "owner",

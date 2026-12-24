@@ -1,0 +1,12 @@
+process.env.NODE_ENV = "test";
+process.env.ENABLE_DEMO_AUTH = "false";
+process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/hostel_saas_phase1a_test";
+process.env.JWT_SECRET = "isolated-phase1a-test-jwt-secret";
+process.env.RAZORPAY_KEY_ID = "test_key_id";
+process.env.RAZORPAY_KEY_SECRET = "test_key_secret";
+process.env.RAZORPAY_WEBHOOK_SECRET = "isolated-phase1a-webhook-secret";
+process.env.REDIS_URL = "redis://127.0.0.1:6379/15";
+process.env.OTP_HMAC_SECRET = "test-only-otp-hmac-secret-32chars-min";
+process.env.OTP_EXPIRY_SECONDS = "300";
+process.env.OTP_MAX_ATTEMPTS = "5";
+process.env.OTP_RESEND_COOLDOWN_SECONDS = "60";

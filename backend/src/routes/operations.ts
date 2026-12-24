@@ -18,7 +18,7 @@ import {
   Visitor,
   WeeklyMenu,
 } from "../models";
-import { getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
+import { assertHostelAccess, getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
 import { asyncHandler, isPastCurfew, rangesOverlap } from "../utils/helpers";
 import { logAudit } from "../utils/audit";
 
@@ -41,7 +41,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const filter = getOrgFilter(req, hostelId);
-    if (req.auth!.role === "resident" && req.auth!.residentId) {
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
       filter.residentId = new Types.ObjectId(req.auth!.residentId);
     }
 
@@ -130,7 +134,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const filter = getOrgFilter(req, hostelId);
-    if (req.auth!.role === "resident" && req.auth!.residentId) {
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
       filter.residentId = new Types.ObjectId(req.auth!.residentId);
     }
 
@@ -268,6 +276,7 @@ router.post(
     });
     const data = schema.parse(req.body);
     const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const hostelId = await assertHostelAccess(req, data.hostelId);
 
     // Idempotency check via clientId (OPS-7)
     const dup = await GateLog.findOne({ clientId: data.clientId }).lean();
@@ -277,8 +286,8 @@ router.post(
     }
 
     const resident = data.qrCode
-      ? await Resident.findOne({ orgId, qrCode: data.qrCode.trim().toUpperCase() }).lean()
-      : await Resident.findOne({ _id: data.residentId, orgId }).lean();
+      ? await Resident.findOne({ orgId, hostelId, qrCode: data.qrCode.trim().toUpperCase() }).lean()
+      : await Resident.findOne({ _id: data.residentId, orgId, hostelId }).lean();
     if (!resident) {
       res.status(404).json({ error: "Resident not found for provided QR or ID" });
       return;
@@ -380,9 +389,10 @@ router.post(
       purpose: z.string().optional(),
     });
     const data = schema.parse(req.body);
+    const hId = await assertHostelAccess(req, data.hostelId);
     const visitor = await Visitor.create({
       orgId: new Types.ObjectId(req.auth!.orgId!),
-      hostelId: new Types.ObjectId(data.hostelId),
+      hostelId: hId,
       residentId: new Types.ObjectId(data.residentId),
       name: data.name,
       phone: data.phone,
@@ -432,9 +442,10 @@ router.post(
       pinned: z.boolean().default(false),
     });
     const data = schema.parse(req.body);
+    const hId = await assertHostelAccess(req, data.hostelId);
     const notice = await Notice.create({
       orgId: new Types.ObjectId(req.auth!.orgId!),
-      hostelId: new Types.ObjectId(data.hostelId),
+      hostelId: hId,
       title: data.title,
       body: data.body,
       audienceType: data.audienceType,

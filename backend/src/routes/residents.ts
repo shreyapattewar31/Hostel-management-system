@@ -11,7 +11,7 @@ import {
   Resident,
   Room,
 } from "../models";
-import { getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
+import { assertHostelAccess, getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
 import { asyncHandler, calculateAgeYears, generateDocNumber, generateResidentQrCode, maskAadhaar } from "../utils/helpers";
 import { calculateJoiningRentPaise, calculateMoveOutSettlement, rupeesToPaise } from "../utils/billingRules";
 import { logAudit } from "../utils/audit";
@@ -52,7 +52,7 @@ router.post(
     });
     const data = schema.parse(req.body);
     const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hostelId = new Types.ObjectId(data.hostelId);
+    const hostelId = await assertHostelAccess(req, data.hostelId);
 
     // Check if any bed is vacant; if not, auto-assign to waitlist (RES-1)
     const vacantCount = await Bed.countDocuments({ orgId, hostelId, status: "vacant" });
@@ -148,7 +148,11 @@ router.get(
     if (status) filter.status = status;
 
     // Residents can only see their own profile
-    if (req.auth!.role === "resident" && req.auth!.residentId) {
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
       filter._id = new Types.ObjectId(req.auth!.residentId);
     }
 
@@ -231,10 +235,11 @@ router.post(
       return;
     }
 
-    const filter = getOrgFilter(req);
+    const hostelId = await assertHostelAccess(req, data.hostelId);
+    const filter = getOrgFilter(req, hostelId.toString());
     const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hostel = await Hostel.findOne({ _id: data.hostelId, orgId: filter.orgId }).lean();
-    const bed = await Bed.findOne({ _id: data.bedId, orgId: filter.orgId });
+    const hostel = await Hostel.findOne({ _id: hostelId, orgId: filter.orgId }).lean();
+    const bed = await Bed.findOne({ _id: data.bedId, orgId: filter.orgId, hostelId });
     if (!hostel || !bed) {
       res.status(404).json({ error: "Hostel or bed not found" });
       return;
@@ -386,8 +391,28 @@ router.post(
       intendedMoveOutAt: z.string(),
     });
     const { intendedMoveOutAt } = schema.parse(req.body);
-    const filter = getOrgFilter(req);
-    const resident = await Resident.findOne({ _id: req.params.id, orgId: filter.orgId });
+    const residentIdParam = String(req.params.id);
+    if (!Types.ObjectId.isValid(residentIdParam)) {
+      res.status(400).json({ error: "Invalid resident id" });
+      return;
+    }
+
+    let residentQuery: Record<string, unknown>;
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || residentIdParam !== req.auth!.residentId) {
+        res.status(403).json({ error: "Residents can only submit a notice for their own account" });
+        return;
+      }
+      residentQuery = {
+        _id: new Types.ObjectId(req.auth!.residentId),
+        orgId: new Types.ObjectId(req.auth!.orgId!),
+      };
+    } else {
+      const filter = getOrgFilter(req);
+      residentQuery = { _id: new Types.ObjectId(residentIdParam), ...filter };
+    }
+
+    const resident = await Resident.findOne(residentQuery);
     if (!resident) {
       res.status(404).json({ error: "Resident not found" });
       return;
@@ -491,7 +516,7 @@ router.post(
     const data = schema.parse(req.body);
     const filter = getOrgFilter(req);
 
-    const resident = await Resident.findOne({ _id: req.params.id, orgId: filter.orgId });
+    const resident = await Resident.findOne({ _id: req.params.id, ...filter });
     if (!resident) {
       res.status(404).json({ error: "Resident not found" });
       return;
@@ -594,7 +619,7 @@ router.post(
     });
     const { hostelId, rows } = schema.parse(req.body);
     const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hId = new Types.ObjectId(hostelId);
+    const hId = await assertHostelAccess(req, hostelId);
 
     const results: Array<{ row: number; status: "imported" | "error"; message: string }> = [];
     for (let i = 0; i < rows.length; i++) {

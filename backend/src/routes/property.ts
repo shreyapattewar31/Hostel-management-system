@@ -2,8 +2,9 @@ import { Router } from "express";
 import bcrypt from "bcryptjs";
 import { Types } from "mongoose";
 import { z } from "zod";
+import crypto from "crypto";
 import { Allotment, Bed, Hostel, Organisation, Plan, Resident, Room, User } from "../models";
-import { getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
+import { assertHostelAccess, getOrgFilter, requireAuth, requireRoles, validateOrgHostelIds } from "../middleware/auth";
 import { asyncHandler } from "../utils/helpers";
 import { logAudit } from "../utils/audit";
 import { rupeesToPaise } from "../utils/billingRules";
@@ -109,21 +110,84 @@ router.post(
   })
 );
 
-/* Update hostel billing settings */
+/* Update hostel details & billing settings (strict allowlist) */
 router.patch(
   "/hostels/:id",
   requireRoles("owner"),
   asyncHandler(async (req, res) => {
+    const schema = z
+      .object({
+        name: z.string().min(2).max(100).optional(),
+        address: z.string().min(2).max(250).optional(),
+        city: z.string().min(2).max(80).optional(),
+        type: z.enum(["boys", "girls", "coed"]).optional(),
+        curfewTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+        mealOptOutCutoffHour: z.number().int().min(0).max(23).optional(),
+        billingSettings: z
+          .object({
+            invoiceDay: z.number().int().min(1).max(28).optional(),
+            dueDay: z.number().int().min(1).max(28).optional(),
+            lateFeePerDayPaise: z.number().int().min(0).optional(),
+            lateFeeCapPaise: z.number().int().min(0).optional(),
+            securityDepositMonths: z.number().int().min(0).max(12).optional(),
+            noticePeriodDays: z.number().int().min(0).max(180).optional(),
+            gstEnabled: z.boolean().optional(),
+            gstRatePercent: z.number().min(0).max(28).optional(),
+            waiverLimitPaise: z.number().int().min(0).optional(),
+            reminderDaysBefore: z.array(z.number().int().min(0).max(30)).optional(),
+            reminderDaysAfter: z.array(z.number().int().min(0).max(90)).optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict();
+
+    const parsed = schema.parse(req.body);
+    const hostelIdParam = String(req.params.id);
+    if (!Types.ObjectId.isValid(hostelIdParam)) {
+      res.status(400).json({ error: "Invalid hostel id" });
+      return;
+    }
+
     const filter = getOrgFilter(req);
+    const update: Record<string, unknown> = {};
+    if (parsed.name !== undefined) update.name = parsed.name;
+    if (parsed.address !== undefined) update.address = parsed.address;
+    if (parsed.city !== undefined) update.city = parsed.city;
+    if (parsed.type !== undefined) update.type = parsed.type;
+    if (parsed.curfewTime !== undefined) update.curfewTime = parsed.curfewTime;
+    if (parsed.mealOptOutCutoffHour !== undefined) update.mealOptOutCutoffHour = parsed.mealOptOutCutoffHour;
+    if (parsed.billingSettings) {
+      for (const [k, v] of Object.entries(parsed.billingSettings)) {
+        if (v !== undefined) update[`billingSettings.${k}`] = v;
+      }
+    }
+
+    if (Object.keys(update).length === 0) {
+      res.status(400).json({ error: "No editable fields provided" });
+      return;
+    }
+
     const hostel = await Hostel.findOneAndUpdate(
-      { _id: req.params.id, orgId: filter.orgId },
-      { $set: req.body },
-      { new: true }
+      { _id: req.params.id, orgId: filter.orgId, deleted: false },
+      { $set: update },
+      { new: true, runValidators: true }
     );
     if (!hostel) {
       res.status(404).json({ error: "Hostel not found" });
       return;
     }
+
+    await logAudit({
+      orgId: filter.orgId as Types.ObjectId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "HOSTEL_UPDATED",
+      entity: "hostel",
+      entityId: hostel._id.toString(),
+      after: update,
+    });
+
     res.json({ hostel });
   })
 );
@@ -149,33 +213,38 @@ router.post(
   asyncHandler(async (req, res) => {
     const schema = z.object({
       name: z.string().min(2),
-      phone: z.string().min(8).max(15),
+      phone: z.string().trim().regex(/^\+?[0-9]{10,15}$/, "Enter a valid mobile number"),
       email: z.string().email().optional(),
       role: z.enum(["warden", "accountant", "guard"]),
       hostelIds: z.array(z.string()).min(1),
-      password: z.string().min(6).default("Staff@123"),
+      password: z.string().min(8).optional(),
     });
     const data = schema.parse(req.body);
-    const passwordHash = await bcrypt.hash(data.password, 10);
+    const orgIdStr = req.auth!.orgId!;
+    const validatedHostelIds = await validateOrgHostelIds(orgIdStr, data.hostelIds);
+
+    // Avoid any hardcoded default shared password; generate unusable random placeholder if omitted
+    const rawPassword = data.password ?? crypto.randomBytes(24).toString("hex");
+    const passwordHash = await bcrypt.hash(rawPassword, 10);
 
     const user = await User.create({
-      orgId: new Types.ObjectId(req.auth!.orgId!),
+      orgId: new Types.ObjectId(orgIdStr),
       name: data.name,
       phone: data.phone,
       email: data.email,
       passwordHash,
       role: data.role,
-      hostelIds: data.hostelIds.map((id) => new Types.ObjectId(id)),
+      hostelIds: validatedHostelIds,
     });
 
     await logAudit({
-      orgId: req.auth!.orgId,
+      orgId: orgIdStr,
       userId: req.auth!.userId,
       userName: req.auth!.name,
       action: "STAFF_INVITED",
       entity: "user",
       entityId: user._id.toString(),
-      after: { name: user.name, role: user.role, phone: user.phone },
+      after: { name: user.name, role: user.role, phone: user.phone, hostelIds: validatedHostelIds.map(String) },
     });
 
     res.status(201).json({
@@ -186,6 +255,7 @@ router.post(
         role: user.role,
         hostelIds: user.hostelIds,
       },
+      inviteStatus: data.password ? "password_set" : "pending_activation_delivery_not_configured",
     });
   })
 );
@@ -257,6 +327,9 @@ router.post(
         .min(1),
     });
     const data = schema.parse(req.body);
+    const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const hostelId = await assertHostelAccess(req, data.hostelId);
+
     const totalNewBeds = data.rooms.reduce((s, r) => s + r.sharing, 0);
     const limitCheck = await checkBedLimit(req.auth!.orgId!, totalNewBeds);
     if (!limitCheck.allowed) {
@@ -266,8 +339,6 @@ router.post(
       return;
     }
 
-    const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hostelId = new Types.ObjectId(data.hostelId);
     const labels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
     const created: Array<{ roomNumber: string; bedsCreated: number }> = [];
 
@@ -346,8 +417,8 @@ router.post(
     const data = schema.parse(req.body);
     const filter = getOrgFilter(req);
 
-    const resident = await Resident.findOne({ _id: data.residentId, orgId: filter.orgId });
-    const targetBed = await Bed.findOne({ _id: data.targetBedId, orgId: filter.orgId });
+    const resident = await Resident.findOne({ _id: data.residentId, ...filter });
+    const targetBed = await Bed.findOne({ _id: data.targetBedId, ...filter });
     if (!resident || !targetBed) {
       res.status(404).json({ error: "Resident or target bed not found" });
       return;

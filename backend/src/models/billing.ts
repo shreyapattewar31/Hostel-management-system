@@ -26,6 +26,7 @@ export interface IInvoice {
   status: "unpaid" | "partial" | "paid" | "waived" | "reversed";
   reversedReason?: string;
   createdAt: Date;
+  paymentIds: Types.ObjectId[];
 }
 
 const invoiceSchema = new Schema<IInvoice>(
@@ -61,6 +62,12 @@ const invoiceSchema = new Schema<IInvoice>(
       index: true,
     },
     reversedReason: { type: String },
+    paymentIds: {
+      type: [Schema.Types.ObjectId],
+      ref: "Payment",
+      default: [],
+      index: false,
+    },
   },
   { timestamps: true }
 );
@@ -78,6 +85,10 @@ export interface IPayment {
   amountPaise: number;
   mode: "upi" | "card" | "netbanking" | "cash" | "bank_transfer";
   gatewayId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  gatewayMethod?: string;
+  source: "manual" | "razorpay";
   reference?: string;
   allocations: Array<{
     invoiceId: Types.ObjectId;
@@ -105,6 +116,10 @@ const paymentSchema = new Schema<IPayment>(
       required: true,
     },
     gatewayId: { type: String },
+    razorpayOrderId: { type: String, trim: true },
+    razorpayPaymentId: { type: String, trim: true },
+    gatewayMethod: { type: String, trim: true },
+    source: { type: String, enum: ["manual", "razorpay"], default: "manual" },
     reference: { type: String },
     allocations: [
       {
@@ -122,6 +137,8 @@ const paymentSchema = new Schema<IPayment>(
   { timestamps: true }
 );
 paymentSchema.index({ gatewayId: 1 }, { unique: true, sparse: true });
+paymentSchema.index({ razorpayOrderId: 1 }, { unique: true, sparse: true });
+paymentSchema.index({ razorpayPaymentId: 1 }, { unique: true, sparse: true });
 paymentSchema.index({ orgId: 1, receiptNumber: 1 }, { unique: true });
 
 export const Payment = mongoose.model<IPayment>("Payment", paymentSchema);

@@ -1,11 +1,110 @@
 import dotenv from "dotenv";
+import { z } from "zod";
+
 dotenv.config();
 
-export const env = {
-  port: Number(process.env.PORT || 5000),
-  mongodbUri: process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/hostel_saas",
-  jwtSecret: process.env.JWT_SECRET || "dev-hostel-saas-jwt-secret-change-in-production",
-  jwtExpiresIn: process.env.JWT_EXPIRES_IN || "7d",
-  corsOrigin: process.env.CORS_ORIGIN || "http://localhost:3000",
-  razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "dev-razorpay-webhook-secret",
-};
+const redisUrlSchema = z.string().superRefine((value, ctx) => {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "REDIS_URL must be a valid redis:// or rediss:// URL",
+    });
+    return;
+  }
+
+  if (url.protocol !== "redis:" && url.protocol !== "rediss:") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "REDIS_URL must use redis:// or rediss://",
+    });
+    return;
+  }
+
+  if (!url.hostname) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "REDIS_URL must include a host",
+    });
+    return;
+  }
+
+  const port = Number(url.port || (url.protocol === "rediss:" ? "6380" : "6379"));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "REDIS_URL has an invalid port",
+    });
+    return;
+  }
+
+  if (/rejectUnauthorized\s*=\s*(false|0)/i.test(url.search)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "REDIS_URL must not disable TLS certificate verification",
+    });
+  }
+});
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().positive().default(5000),
+  MONGODB_URI: z.string().min(1).default("mongodb://127.0.0.1:27017/hostel_saas"),
+  JWT_SECRET: z.string().optional(),
+  JWT_EXPIRES_IN: z.string().default("7d"),
+  CORS_ORIGIN: z.string().default("http://localhost:3000"),
+  RAZORPAY_KEY_ID: z.string().default(""),
+  RAZORPAY_KEY_SECRET: z.string().default(""),
+  RAZORPAY_WEBHOOK_SECRET: z.string().default(""),
+  REDIS_URL: redisUrlSchema,
+  OTP_HMAC_SECRET: z.string().min(32),
+  OTP_EXPIRY_SECONDS: z.coerce.number().int().positive(),
+  OTP_MAX_ATTEMPTS: z.coerce.number().int().positive(),
+  OTP_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(0),
+});
+
+export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
+  const parsed = envSchema.safeParse(input);
+  if (!parsed.success) {
+    const paths = Array.from(
+      new Set(parsed.error.issues.map((issue) => issue.path.join(".") || "env"))
+    );
+    throw new Error(`Invalid environment configuration: ${paths.join(", ")}`);
+  }
+
+  const data = parsed.data;
+  return {
+    nodeEnv: data.NODE_ENV,
+    isProduction: data.NODE_ENV === "production",
+    isTest: data.NODE_ENV === "test",
+    port: data.PORT,
+    mongodbUri: data.MONGODB_URI,
+    jwtSecret:
+      data.JWT_SECRET ||
+      (data.NODE_ENV === "production" ? "" : "local-ephemeral-dev-secret-not-for-production"),
+    jwtExpiresIn: data.JWT_EXPIRES_IN,
+    corsOrigin: data.CORS_ORIGIN,
+    razorpayKeyId: data.RAZORPAY_KEY_ID,
+    razorpayKeySecret: data.RAZORPAY_KEY_SECRET,
+    razorpayWebhookSecret: data.RAZORPAY_WEBHOOK_SECRET,
+    enableDemoAuth:
+      data.NODE_ENV !== "production" && input.ENABLE_DEMO_AUTH === "true",
+    redisUrl: data.REDIS_URL,
+    otpHmacSecret: data.OTP_HMAC_SECRET,
+    otpExpirySeconds: data.OTP_EXPIRY_SECONDS,
+    otpMaxAttempts: data.OTP_MAX_ATTEMPTS,
+    otpResendCooldownSeconds: data.OTP_RESEND_COOLDOWN_SECONDS,
+  };
+}
+
+export const env = parseEnv();
+
+export function assertRazorpayConfigured(): void {
+  if (!env.razorpayKeyId || !env.razorpayKeySecret || !env.razorpayWebhookSecret) {
+    throw new Error(
+      "Razorpay credentials are not configured. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET."
+    );
+  }
+}

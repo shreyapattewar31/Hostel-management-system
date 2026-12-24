@@ -9,12 +9,26 @@ import {
   Hostel,
   Invoice,
   Payment,
+  PaymentOrder,
   Resident,
   Room,
 } from "../models";
-import { getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
+import { assertHostelAccess, getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
 import { env } from "../config/env";
 import { asyncHandler, generateDocNumber } from "../utils/helpers";
+import {
+  createRazorpayOrder,
+  fetchRazorpayOrderPayments,
+  fetchRazorpayPayment,
+  captureRazorpayPayment,
+  verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature,
+} from "../utils/razorpay";
+import {
+  finalizeCapturedPayment,
+  markFailedPayment,
+  PaymentError,
+} from "../utils/paymentFinalizer";
 import {
   allocatePaymentFifo,
   calculateGstPaise,
@@ -26,91 +40,428 @@ import { logAudit } from "../utils/audit";
 
 const router = Router();
 
-/* Razorpay webhook (signature verified; idempotent via unique gatewayId) */
-router.post(
-  "/payments/razorpay-webhook",
-  asyncHandler(async (req, res) => {
-    const signature = req.headers["x-razorpay-signature"] as string | undefined;
-    if (signature) {
-      const expected = crypto
-        .createHmac("sha256", env.razorpayWebhookSecret)
-        .update(JSON.stringify(req.body))
-        .digest("hex");
-      if (signature !== expected) {
-        res.status(400).json({ error: "Invalid webhook signature" });
+/* Razorpay webhook: verify raw-body HMAC, then handle real Razorpay events idempotently. */
+export const razorpayWebhookHandler = asyncHandler(async (req, res) => {
+  if (!env.razorpayWebhookSecret) {
+    res.status(503).json({ error: "Payment webhook secret is not configured" });
+    return;
+  }
+  const signature = req.headers["x-razorpay-signature"];
+  if (typeof signature !== "string" || !signature) {
+    res.status(401).json({ error: "Missing webhook signature" });
+    return;
+  }
+  const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
+  if (!rawBody) {
+    res.status(400).json({ error: "Unable to verify webhook payload" });
+    return;
+  }
+  if (!verifyRazorpayWebhookSignature(rawBody, signature)) {
+    res.status(401).json({ error: "Invalid webhook signature" });
+    return;
+  }
+
+  const event = req.body as {
+    event?: string;
+    id?: string;
+    payload?: {
+      payment?: { entity?: any };
+      order?: { entity?: any };
+    };
+  };
+
+  if (!event || typeof event.event !== "string") {
+    res.status(400).json({ error: "Missing Razorpay event" });
+    return;
+  }
+
+  try {
+    if (event.event === "payment.captured") {
+      const payment = event.payload?.payment?.entity;
+      if (!payment?.id || !payment?.order_id) {
+        res.status(400).json({ error: "Invalid payment.captured payload" });
         return;
       }
-    }
-
-    const { gatewayId, residentId, amountPaise, mode = "upi" } = req.body as {
-      gatewayId: string;
-      residentId: string;
-      amountPaise: number;
-      mode?: "upi" | "card" | "netbanking";
-    };
-
-    if (!gatewayId || !residentId || !amountPaise) {
-      res.status(400).json({ error: "Missing required webhook fields" });
+      const amountPaise = Number(payment.amount);
+      if (!Number.isFinite(amountPaise) || amountPaise <= 0 || payment.currency !== "INR") {
+        res.status(400).json({ error: "Invalid payment amount or currency" });
+        return;
+      }
+      const result = await finalizeCapturedPayment({
+        razorpayOrderId: payment.order_id,
+        razorpayPaymentId: payment.id,
+        amountPaise,
+        currency: payment.currency,
+        method: payment.method,
+        source: "webhook",
+        eventId: event.id,
+      });
+      res.json({
+        status: "captured",
+        idempotent: result.idempotent,
+        receiptNumber: result.payment.receiptNumber,
+        payment: {
+          id: result.payment._id,
+          razorpayOrderId: result.payment.razorpayOrderId,
+          razorpayPaymentId: result.payment.razorpayPaymentId,
+          amountPaise: result.payment.amountPaise,
+          receiptNumber: result.payment.receiptNumber,
+        },
+      });
       return;
     }
 
-    // Idempotency check
-    const existing = await Payment.findOne({ gatewayId });
-    if (existing) {
-      res.json({ status: "ignored_duplicate", paymentId: existing._id });
+    if (event.event === "payment.failed") {
+      const payment = event.payload?.payment?.entity;
+      if (!payment?.id || !payment?.order_id) {
+        res.status(400).json({ error: "Invalid payment.failed payload" });
+        return;
+      }
+      const result = await markFailedPayment({
+        razorpayOrderId: payment.order_id,
+        razorpayPaymentId: payment.id,
+        reason: payment.error_description || "payment_failed",
+        source: "webhook",
+        eventId: event.id,
+      });
+      if (result.status === "unknown") {
+        res.status(404).json({ error: "Unknown Razorpay order" });
+        return;
+      }
+      res.json({
+        status: result.status,
+        orderId: result.order?._id,
+        failureReason: result.order?.failureReason,
+      });
       return;
     }
 
-    const resident = await Resident.findById(residentId);
-    if (!resident) {
-      res.status(404).json({ error: "Resident not found" });
+    if (event.event === "order.paid") {
+      const order = event.payload?.order?.entity;
+      if (!order?.id) {
+        res.status(400).json({ error: "Invalid order.paid payload" });
+        return;
+      }
+      const payments = await fetchRazorpayOrderPayments(order.id);
+      const captured = payments.find(
+        (p) =>
+          p.status === "captured" &&
+          Number(p.amount) === Number(order.amount) &&
+          p.currency === order.currency
+      );
+      if (!captured) {
+        res.json({ status: "order_paid_no_captured_payment" });
+        return;
+      }
+      const result = await finalizeCapturedPayment({
+        razorpayOrderId: order.id,
+        razorpayPaymentId: captured.id,
+        amountPaise: Number(captured.amount),
+        currency: captured.currency,
+        method: captured.method,
+        source: "webhook",
+        eventId: event.id,
+      });
+      res.json({
+        status: "captured",
+        idempotent: result.idempotent,
+        receiptNumber: result.payment.receiptNumber,
+      });
       return;
     }
 
-    const openInvoices = await Invoice.find({
-      orgId: resident.orgId,
-      residentId: resident._id,
+    res.json({ status: "ignored", event: event.event });
+  } catch (err) {
+    if (err instanceof PaymentError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    console.error("[razorpay webhook]", err);
+    res.status(500).json({ error: "Webhook processing failed" });
+  }
+});
+
+router.post("/payments/razorpay-webhook", razorpayWebhookHandler);
+
+router.post("/payments/razorpay-webhook", razorpayWebhookHandler);
+
+router.use(requireAuth);
+
+async function withInvoiceAllocations(payment: any): Promise<any> {
+  const base = typeof payment.toObject === "function" ? payment.toObject() : payment;
+  const invoiceIds = (base.allocations || []).map((allocation: any) => allocation.invoiceId);
+  const invoices = await Invoice.find({ _id: { $in: invoiceIds }, orgId: base.orgId }).lean();
+  const invoiceById = new Map(invoices.map((invoice) => [invoice._id.toString(), invoice]));
+  return {
+    ...base,
+    allocations: (base.allocations || []).map((allocation: any) => ({
+      ...allocation,
+      invoice: invoiceById.get(allocation.invoiceId.toString()) || null,
+    })),
+  };
+}
+
+function publicCheckoutOrder(order: any, invoice: any, resident: any): any {
+  return {
+    orderId: order.razorpayOrderId,
+    razorpayOrderId: order.razorpayOrderId,
+    amountPaise: order.amountPaise,
+    currency: order.currency,
+    keyId: env.razorpayKeyId,
+    description: `${invoice.invoiceNumber} - ${invoice.period}`,
+    prefill: {
+      name: resident.name,
+      contact: resident.phone,
+      email: resident.email || undefined,
+    },
+    invoice: {
+      _id: invoice._id.toString(),
+      invoiceNumber: invoice.invoiceNumber,
+      period: invoice.period,
+      totalPaise: invoice.totalPaise,
+      paidPaise: invoice.paidPaise,
+      duePaise: invoice.totalPaise - invoice.paidPaise,
+    },
+  };
+}
+
+function sendPaymentError(res: import("express").Response, err: unknown): void {
+  if (err instanceof PaymentError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  console.error("[payment]", err);
+  res.status(500).json({ error: "Payment processing failed" });
+}
+
+/* Resident-initiated Razorpay Test Mode order. The amount is derived from the invoice only. */
+router.post(
+  "/payments/create-order",
+  requireRoles("resident"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({ invoiceId: z.string().refine((id) => Types.ObjectId.isValid(id), "Invalid invoiceId") }).strict();
+    const { invoiceId } = schema.parse(req.body);
+    const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const residentId = new Types.ObjectId(req.auth!.residentId!);
+
+    const invoice = await Invoice.findOne({
+      _id: invoiceId,
+      orgId,
+      residentId,
       status: { $in: ["unpaid", "partial"] },
-    }).sort({ dueAt: 1 });
+    }).lean();
+    if (!invoice) {
+      res.status(404).json({ error: "Invoice not found or not payable" });
+      return;
+    }
 
-    const { allocations } = allocatePaymentFifo(
-      amountPaise,
-      openInvoices.map((i) => ({
-        id: i._id.toString(),
-        dueAt: i.dueAt,
-        totalPaise: i.totalPaise + i.lateFeePaise,
-        paidPaise: i.paidPaise,
-      }))
-    );
+    const resident = await Resident.findOne({ _id: residentId, orgId }).select("name phone email").lean();
+    if (!resident) {
+      res.status(403).json({ error: "Resident profile is not linked to this account" });
+      return;
+    }
 
-    const payment = await Payment.create({
-      orgId: resident.orgId,
-      hostelId: resident.hostelId,
-      residentId: resident._id,
-      receiptNumber: generateDocNumber("RCP"),
-      amountPaise,
-      mode,
-      gatewayId,
-      allocations: allocations.map((a) => ({
-        invoiceId: new Types.ObjectId(a.invoiceId),
-        appliedPaise: a.appliedPaise,
-      })),
-      status: "captured",
-      paidAt: new Date(),
+    const due = invoice.totalPaise - invoice.paidPaise;
+    if (due <= 0) {
+      res.status(409).json({ error: "Invoice is already fully paid" });
+      return;
+    }
+
+    const activeOrder = await PaymentOrder.findOne({ invoiceId: invoice._id, active: true }).lean();
+    if (activeOrder) {
+      if (activeOrder.status === "captured") {
+        res.status(409).json({ error: "Invoice is already paid" });
+        return;
+      }
+      res.json(publicCheckoutOrder(activeOrder, invoice, resident));
+      return;
+    }
+
+    const receipt = `r_${crypto.randomBytes(12).toString("hex")}`;
+    let razorpayOrder;
+    try {
+      razorpayOrder = await createRazorpayOrder({
+        amountPaise: due,
+        receipt,
+        notes: {
+          invoiceId: invoice._id.toString(),
+          residentId: residentId.toString(),
+          orgId: orgId.toString(),
+          kind: "rent",
+        },
+      });
+    } catch (err) {
+      console.error("[razorpay create order]", err instanceof Error ? err.message : err);
+      res.status(502).json({ error: "Could not create Razorpay order" });
+      return;
+    }
+
+    let order;
+    try {
+      order = await PaymentOrder.create({
+        orgId,
+        hostelId: invoice.hostelId,
+        residentId,
+        invoiceId: invoice._id,
+        razorpayOrderId: razorpayOrder.id,
+        amountPaise: due,
+        currency: "INR",
+        status: "created",
+        active: true,
+      });
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        const existing =
+          (await PaymentOrder.findOne({ invoiceId: invoice._id, active: true }).lean()) ||
+          (await PaymentOrder.findOne({ razorpayOrderId: razorpayOrder.id }).lean());
+        if (existing) {
+          res.json(publicCheckoutOrder(existing, invoice, resident));
+          return;
+        }
+      }
+      throw err;
+    }
+
+    await logAudit({
+      orgId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "PAYMENT_ORDER_CREATED",
+      entity: "payment_order",
+      entityId: order._id.toString(),
+      after: {
+        razorpayOrderId: order.razorpayOrderId,
+        invoiceId: invoice._id.toString(),
+        amountPaise: order.amountPaise,
+      },
     });
 
-    for (const a of allocations) {
-      await Invoice.findByIdAndUpdate(a.invoiceId, {
-        paidPaise: a.newPaidPaise,
-        status: a.newStatus,
-      });
-    }
-
-    res.json({ status: "captured", payment });
+    res.status(201).json(publicCheckoutOrder(order, invoice, resident));
   })
 );
 
-router.use(requireAuth);
+/* Resident-confirmed verification. The frontend callback is never treated as proof of payment. */
+router.post(
+  "/payments/verify",
+  requireRoles("resident"),
+  asyncHandler(async (req, res) => {
+    const schema = z
+      .object({
+        razorpay_order_id: z.string().min(1),
+        razorpay_payment_id: z.string().min(1),
+        razorpay_signature: z.string().min(1),
+      })
+      .strict();
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = schema.parse(req.body);
+
+    if (!env.razorpayKeySecret) {
+      res.status(503).json({ error: "Razorpay payment key is not configured" });
+      return;
+    }
+    if (!verifyRazorpayPaymentSignature(razorpay_order_id, razorpay_payment_id, razorpay_signature)) {
+      res.status(400).json({ error: "Invalid payment signature" });
+      return;
+    }
+
+    const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const residentId = new Types.ObjectId(req.auth!.residentId!);
+    const order = await PaymentOrder.findOne({ razorpayOrderId: razorpay_order_id, orgId, residentId }).lean();
+    if (!order) {
+      res.status(404).json({ error: "Payment order not found" });
+      return;
+    }
+    if (order.status === "captured") {
+      if (order.razorpayPaymentId === razorpay_payment_id) {
+        const existing = await Payment.findOne({ razorpayOrderId: razorpay_order_id });
+        if (existing) {
+          const invoice = await Invoice.findById(order.invoiceId).lean();
+          res.json({
+            status: "captured",
+            idempotent: true,
+            receiptNumber: existing.receiptNumber,
+            payment: await withInvoiceAllocations(existing),
+            invoice,
+          });
+          return;
+        }
+      }
+      res.status(409).json({ error: "Order is already captured with a different payment" });
+      return;
+    }
+    if (order.status === "failed" || order.status === "cancelled" || order.status === "expired") {
+      res.status(409).json({ error: "Payment order is no longer payable" });
+      return;
+    }
+
+    let gatewayPayment = await fetchRazorpayPayment(razorpay_payment_id);
+    if (gatewayPayment.order_id !== order.razorpayOrderId) {
+      res.status(400).json({ error: "Payment does not belong to this order" });
+      return;
+    }
+    if (Number(gatewayPayment.amount) !== order.amountPaise || gatewayPayment.currency !== "INR") {
+      res.status(400).json({ error: "Payment amount or currency does not match the order" });
+      return;
+    }
+    if (gatewayPayment.status === "authorized") {
+      gatewayPayment = await captureRazorpayPayment(gatewayPayment.id, order.amountPaise, "INR");
+    }
+    if (gatewayPayment.status !== "captured") {
+      if (gatewayPayment.status === "failed") {
+        await markFailedPayment({
+          razorpayOrderId: order.razorpayOrderId,
+          razorpayPaymentId: gatewayPayment.id,
+          reason: gatewayPayment.error_description || "payment_failed",
+          source: "verify",
+        });
+      }
+      res.status(402).json({ error: "Payment is not captured" });
+      return;
+    }
+
+    try {
+      const result = await finalizeCapturedPayment({
+        razorpayOrderId: order.razorpayOrderId,
+        razorpayPaymentId: gatewayPayment.id,
+        amountPaise: Number(gatewayPayment.amount),
+        currency: gatewayPayment.currency,
+        method: gatewayPayment.method,
+        source: "verify",
+        actor: { userId: req.auth!.userId, userName: req.auth!.name },
+      });
+      const invoice = await Invoice.findById(order.invoiceId).lean();
+      res.json({
+        status: "captured",
+        idempotent: result.idempotent,
+        receiptNumber: result.payment.receiptNumber,
+        payment: await withInvoiceAllocations(result.payment),
+        invoice,
+      });
+    } catch (err) {
+      sendPaymentError(res, err);
+    }
+  })
+);
+
+/* Resident/staff receipt access; ownership is enforced from the authenticated context. */
+router.get(
+  "/payments/:id/receipt",
+  asyncHandler(async (req, res) => {
+    const filter = getOrgFilter(req);
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
+      filter.residentId = new Types.ObjectId(req.auth!.residentId);
+    }
+    const payment = await Payment.findOne({ _id: req.params.id, ...filter }).lean();
+    if (!payment) {
+      res.status(404).json({ error: "Receipt not found" });
+      return;
+    }
+    res.json({ receipt: await withInvoiceAllocations(payment) });
+  })
+);
 
 /* BIL-1: List invoices */
 router.get(
@@ -122,7 +473,11 @@ router.get(
     const filter = getOrgFilter(req, hostelId);
     if (status) filter.status = status;
     if (period) filter.period = period;
-    if (req.auth!.role === "resident" && req.auth!.residentId) {
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
       filter.residentId = new Types.ObjectId(req.auth!.residentId);
     }
 
@@ -147,7 +502,7 @@ router.post(
     });
     const { hostelId, period, preview } = schema.parse(req.body);
     const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hId = new Types.ObjectId(hostelId);
+    const hId = await assertHostelAccess(req, hostelId);
 
     const hostel = await Hostel.findOne({ _id: hId, orgId }).lean();
     if (!hostel) {
@@ -328,7 +683,11 @@ router.get(
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const filter = getOrgFilter(req, hostelId);
-    if (req.auth!.role === "resident" && req.auth!.residentId) {
+    if (req.auth!.role === "resident") {
+      if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
+        res.status(403).json({ error: "Resident profile is not linked to this account" });
+        return;
+      }
       filter.residentId = new Types.ObjectId(req.auth!.residentId);
     }
 
@@ -337,14 +696,14 @@ router.get(
       .populate("hostelId", "name code address city")
       .sort({ paidAt: -1 })
       .lean();
-    res.json({ payments });
+    res.json({ payments: await Promise.all(payments.map((payment) => withInvoiceAllocations(payment))) });
   })
 );
 
-/* Record manual/cash/bank/UPI payment with FIFO allocation across oldest unpaid invoices */
+/* Record manual/cash/bank/UPI payment — restricted to authorised staff only */
 router.post(
   "/payments",
-  requireRoles("owner", "accountant", "warden", "resident"),
+  requireRoles("owner", "accountant", "warden"),
   asyncHandler(async (req, res) => {
     const schema = z.object({
       residentId: z.string(),
@@ -356,7 +715,7 @@ router.post(
     const data = schema.parse(req.body);
     const filter = getOrgFilter(req);
 
-    const resident = await Resident.findOne({ _id: data.residentId, orgId: filter.orgId });
+    const resident = await Resident.findOne({ _id: data.residentId, ...filter });
     if (!resident) {
       res.status(404).json({ error: "Resident not found" });
       return;
@@ -510,9 +869,10 @@ router.post(
       billFile: z.string().optional(),
     });
     const data = schema.parse(req.body);
+    const hId = await assertHostelAccess(req, data.hostelId);
     const expense = await Expense.create({
       orgId: new Types.ObjectId(req.auth!.orgId!),
-      hostelId: new Types.ObjectId(data.hostelId),
+      hostelId: hId,
       category: data.category,
       description: data.description,
       amountPaise: rupeesToPaise(data.amountRupees),

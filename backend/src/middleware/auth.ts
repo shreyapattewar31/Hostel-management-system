@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { Types } from "mongoose";
 import { env } from "../config/env";
-import { Organisation, Role } from "../models";
+import { Hostel, Organisation, Role } from "../models";
 
 export interface AuthContext {
   userId: string;
@@ -23,6 +23,9 @@ declare global {
 }
 
 export function signToken(payload: AuthContext): string {
+  if (!env.jwtSecret) {
+    throw new Error("JWT_SECRET is not configured");
+  }
   return jwt.sign(payload, env.jwtSecret, { expiresIn: env.jwtExpiresIn as jwt.SignOptions["expiresIn"] });
 }
 
@@ -32,6 +35,10 @@ export function signToken(payload: AuthContext): string {
  */
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    if (!env.jwtSecret) {
+      res.status(503).json({ error: "Authentication service is not configured" });
+      return;
+    }
     const header = req.headers.authorization;
     if (!header || !header.startsWith("Bearer ")) {
       res.status(401).json({ error: "Authentication required" });
@@ -79,38 +86,115 @@ export function requireRoles(...roles: Role[]) {
 }
 
 /**
- * Returns a MongoDB filter scoped strictly to the signed-in user's organisation.
- * Throws if an org-level route is called without orgId.
+ * Returns a MongoDB filter scoped strictly to the signed-in user's organisation
+ * and (for scoped staff/residents) strictly to their assigned hostelIds.
+ * Empty hostelIds for warden/accountant/guard MUST deny access (never widen scope).
  */
 export function getOrgFilter(req: Request, requestedHostelId?: string): Record<string, unknown> {
-  if (!req.auth) throw new Error("Missing auth context");
+  if (!req.auth) throw Object.assign(new Error("Missing auth context"), { statusCode: 401 });
   const filter: Record<string, unknown> = {};
 
   if (req.auth.role !== "super_admin") {
-    if (!req.auth.orgId) throw new Error("Missing orgId in auth token");
+    if (!req.auth.orgId || !Types.ObjectId.isValid(req.auth.orgId)) {
+      throw Object.assign(new Error("Invalid organisation context"), { statusCode: 403 });
+    }
     filter.orgId = new Types.ObjectId(req.auth.orgId);
   }
 
-  // Wardens, accountants, guards only see their assigned hostels
   const scopedRoles: Role[] = ["warden", "accountant", "guard"];
-  if (scopedRoles.includes(req.auth.role) && req.auth.hostelIds.length > 0) {
+  if (scopedRoles.includes(req.auth.role)) {
+    const assigned = Array.isArray(req.auth.hostelIds) ? req.auth.hostelIds.filter((id) => Types.ObjectId.isValid(id)) : [];
+    if (assigned.length === 0) {
+      throw Object.assign(new Error("No hostels assigned to this staff account"), { statusCode: 403 });
+    }
     if (requestedHostelId) {
-      if (!req.auth.hostelIds.includes(requestedHostelId)) {
+      if (!Types.ObjectId.isValid(requestedHostelId) || !assigned.includes(requestedHostelId)) {
         throw Object.assign(new Error("Access denied to this hostel"), { statusCode: 403 });
       }
       filter.hostelId = new Types.ObjectId(requestedHostelId);
     } else {
-      filter.hostelId = { $in: req.auth.hostelIds.map((id) => new Types.ObjectId(id)) };
+      filter.hostelId = { $in: assigned.map((id) => new Types.ObjectId(id)) };
     }
-  } else if (requestedHostelId && Types.ObjectId.isValid(requestedHostelId)) {
+  } else if (requestedHostelId) {
+    if (!Types.ObjectId.isValid(requestedHostelId)) {
+      throw Object.assign(new Error("Invalid hostelId"), { statusCode: 400 });
+    }
     filter.hostelId = new Types.ObjectId(requestedHostelId);
   }
 
   return filter;
 }
 
+/**
+ * Verifies that a target hostelId exists, belongs to the authenticated user's organisation,
+ * and (for scoped staff roles) is explicitly assigned to them.
+ */
+export async function assertHostelAccess(req: Request, hostelId: string): Promise<Types.ObjectId> {
+  if (!req.auth) throw Object.assign(new Error("Authentication required"), { statusCode: 401 });
+  if (!Types.ObjectId.isValid(hostelId)) {
+    throw Object.assign(new Error("Invalid hostelId"), { statusCode: 400 });
+  }
+  const hId = new Types.ObjectId(hostelId);
+
+  const query: Record<string, unknown> = { _id: hId, deleted: false };
+  if (req.auth.role !== "super_admin") {
+    if (!req.auth.orgId || !Types.ObjectId.isValid(req.auth.orgId)) {
+      throw Object.assign(new Error("Invalid organisation context"), { statusCode: 403 });
+    }
+    query.orgId = new Types.ObjectId(req.auth.orgId);
+  }
+
+  const hostel = await Hostel.findOne(query).select("_id orgId").lean();
+  if (!hostel) {
+    throw Object.assign(new Error("Hostel not found or does not belong to your organisation"), { statusCode: 404 });
+  }
+
+  const scopedRoles: Role[] = ["warden", "accountant", "guard"];
+  if (scopedRoles.includes(req.auth.role)) {
+    const assigned = Array.isArray(req.auth.hostelIds) ? req.auth.hostelIds : [];
+    if (!assigned.includes(hostelId)) {
+      throw Object.assign(new Error("Access denied to this hostel"), { statusCode: 403 });
+    }
+  }
+
+  return hostel._id;
+}
+
+/**
+ * Validates that every hostelId in the array is a valid ObjectId and belongs to orgId.
+ */
+export async function validateOrgHostelIds(orgId: string, hostelIds: string[]): Promise<Types.ObjectId[]> {
+  if (!Types.ObjectId.isValid(orgId)) {
+    throw Object.assign(new Error("Invalid organisation context"), { statusCode: 403 });
+  }
+  const uniqueIds = Array.from(new Set(hostelIds));
+  if (uniqueIds.length === 0) {
+    throw Object.assign(new Error("At least one valid hostelId is required"), { statusCode: 400 });
+  }
+  for (const id of uniqueIds) {
+    if (!Types.ObjectId.isValid(id)) {
+      throw Object.assign(new Error(`Invalid hostelId: ${id}`), { statusCode: 400 });
+    }
+  }
+  const objectIds = uniqueIds.map((id) => new Types.ObjectId(id));
+  const found = await Hostel.find({
+    _id: { $in: objectIds },
+    orgId: new Types.ObjectId(orgId),
+    deleted: false,
+  })
+    .select("_id")
+    .lean();
+
+  if (found.length !== objectIds.length) {
+    throw Object.assign(new Error("One or more hostelIds do not exist or do not belong to your organisation"), {
+      statusCode: 403,
+    });
+  }
+  return objectIds;
+}
+
 export function canAccessHostel(req: Request, hostelId: string): boolean {
   if (!req.auth) return false;
   if (req.auth.role === "super_admin" || req.auth.role === "owner") return true;
-  return req.auth.hostelIds.includes(hostelId);
+  return Array.isArray(req.auth.hostelIds) && req.auth.hostelIds.includes(hostelId);
 }
