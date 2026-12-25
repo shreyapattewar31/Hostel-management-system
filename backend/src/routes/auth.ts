@@ -109,6 +109,7 @@ const otpVerifyPerIpLimiter = rateLimitMiddleware(
 );
 
 /* Verify OTP & Sign In — strictly no hardcoded OTP bypass */
+/* Phase 1D: Support resident login via OTP */
 router.post(
   "/verify-otp",
   otpVerifyPerIpLimiter,
@@ -136,6 +137,31 @@ router.post(
       return;
     }
 
+    // Phase 1D: For residents with linked resident profiles, verify they remain active (not moved_out)
+    if (user.role === "resident" && user.residentId) {
+      // Check resident status to enforce session revocation after move-out
+      const { Resident } = await import("../models");
+      const resident = await Resident.findById(user.residentId)
+        .select("status hostelId orgId")
+        .lean();
+      if (!resident || resident.status === "moved_out") {
+        res.status(403).json({
+          error: "Resident account has been deactivated after move-out",
+          code: "RESIDENT_DEACTIVATED",
+        });
+        return;
+      }
+
+      // Verify resident org/hostel consistency
+      if (resident.orgId.toString() !== user.orgId?.toString()) {
+        res.status(403).json({
+          error: "Resident organisation mismatch",
+          code: "TENANT_ISOLATION_VIOLATION",
+        });
+        return;
+      }
+    }
+
     const token = signToken({
       userId: user._id.toString(),
       orgId: user.orgId?.toString(),
@@ -144,6 +170,7 @@ router.post(
       phone: user.phone,
       hostelIds: user.hostelIds.map((id) => id.toString()),
       residentId: user.residentId?.toString(),
+      tokenVersion: user.tokenVersion ?? 0,
     });
 
     const org = user.orgId
@@ -198,6 +225,7 @@ router.post(
       phone: user.phone,
       hostelIds: user.hostelIds.map((id) => id.toString()),
       residentId: user.residentId?.toString(),
+      tokenVersion: user.tokenVersion ?? 0,
     });
 
     const org = user.orgId
@@ -369,31 +397,39 @@ router.post(
       city: data.city,
     });
 
-    const hostelCode =
-      data.firstHostelName
-        .replace(/[^a-zA-Z0-9]/g, "")
-        .slice(0, 3)
-        .toUpperCase() || "HST";
+    let hostel;
+    let owner;
+    try {
+      const hostelCode =
+        data.firstHostelName
+          .replace(/[^a-zA-Z0-9]/g, "")
+          .slice(0, 3)
+          .toUpperCase() || "HST";
 
-    const hostel = await Hostel.create({
-      orgId: org._id,
-      name: data.firstHostelName,
-      code: hostelCode,
-      address: `${data.city}`,
-      city: data.city,
-      type: "coed",
-    });
+      hostel = await Hostel.create({
+        orgId: org._id,
+        name: data.firstHostelName,
+        code: hostelCode,
+        address: `${data.city}`,
+        city: data.city,
+        type: "coed",
+      });
 
-    const passwordHash = await bcrypt.hash(data.password, 10);
-    const owner = await User.create({
-      orgId: org._id,
-      name: data.ownerName,
-      phone,
-      email: data.email,
-      passwordHash,
-      role: "owner",
-      hostelIds: [hostel._id],
-    });
+      const passwordHash = await bcrypt.hash(data.password, 10);
+      owner = await User.create({
+        orgId: org._id,
+        name: data.ownerName,
+        phone,
+        email: data.email,
+        passwordHash,
+        role: "owner",
+        hostelIds: [hostel._id],
+      });
+    } catch (err) {
+      if (hostel) await Hostel.findByIdAndDelete(hostel._id);
+      await Organisation.findByIdAndDelete(org._id);
+      throw err;
+    }
 
     await logAudit({
       orgId: org._id,
@@ -412,6 +448,7 @@ router.post(
       name: owner.name,
       phone: owner.phone,
       hostelIds: [hostel._id.toString()],
+      tokenVersion: owner.tokenVersion ?? 0,
     });
 
     res.status(201).json({
@@ -429,12 +466,22 @@ router.post(
   })
 );
 
+/* Logout — revokes active sessions by incrementing tokenVersion */
+router.post(
+  "/logout",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    await User.findByIdAndUpdate(req.auth!.userId, { $inc: { tokenVersion: 1 } });
+    res.json({ message: "Signed out and session revoked." });
+  })
+);
+
 /* Current User Profile */
 router.get(
   "/me",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const user = await User.findById(req.auth!.userId).select("-passwordHash").lean();
+    const user = await User.findById(req.auth!.userId).select("-passwordHash -tokenVersion").lean();
     if (!user) {
       res.status(404).json({ error: "User not found" });
       return;

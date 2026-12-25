@@ -89,22 +89,36 @@ export class OtpService {
     const phone = normalizePhone(rawPhone);
     const now = Date.now();
 
-    // Enforce resend cooldown
+    // Atomically acquire resend cooldown lock (prevents concurrent TOCTOU bypass)
     const cooldownKey = `${challengeKey(purpose, phone)}:cooldown`;
-    const cooldownExists = await this.client.exists(cooldownKey);
-    if (cooldownExists === 1) {
-      throw new Error("Please wait before requesting another OTP for this mobile number.");
+    let cooldownAcquired = false;
+    if (this.resendCooldownSeconds > 0) {
+      const lockResult = await this.client.set(
+        cooldownKey,
+        "1",
+        "EX",
+        this.resendCooldownSeconds,
+        "NX"
+      );
+      if (lockResult !== "OK") {
+        throw new Error("Please wait before requesting another OTP for this mobile number.");
+      }
+      cooldownAcquired = true;
     }
 
     // Per-phone request rate limit using sorted set
     const requestWindowMs = 15 * 60 * 1000;
     const maxRequestsPerPhone = 5;
     const requestKey = requestRateKey(phone);
-    const member = `${now}-${Math.random()}`;
+    const member = `${now}-${crypto.randomBytes(6).toString("hex")}`;
     await this.client.zadd(requestKey, now.toString(), member);
     await this.client.zremrangebyscore(requestKey, 0, now - requestWindowMs);
+    await this.client.expire(requestKey, Math.ceil(requestWindowMs / 1000) + 60);
     const requestCount = await this.client.zcard(requestKey);
     if (requestCount > maxRequestsPerPhone) {
+      if (cooldownAcquired) {
+        await this.client.del(cooldownKey);
+      }
       throw new Error("Too many OTP requests for this mobile number. Please wait before trying again.");
     }
 
@@ -122,10 +136,13 @@ export class OtpService {
       used: false,
     });
 
-    // Store challenge with TTL
-    await this.client.set(challengeKey(purpose, phone), challengePayload, "EX", Math.floor(this.ttlMs / 1000));
-    // Set cooldown key with TTL
-    await this.client.set(cooldownKey, "1", "EX", this.resendCooldownSeconds);
+    // Store challenge with TTL (cooldown lock already atomically held)
+    await this.client.set(
+      challengeKey(purpose, phone),
+      challengePayload,
+      "EX",
+      Math.max(1, Math.floor(this.ttlMs / 1000))
+    );
 
     // Send via SMS provider
     let delivered = false;
@@ -133,9 +150,11 @@ export class OtpService {
       await this.smsProvider.sendOtp(phone, otp, purpose);
       delivered = true;
     } catch (error) {
-      // SMS delivery failed — remove the challenge so an unusable OTP is not stored
+      // SMS delivery failed — remove the challenge and release cooldown lock
       await this.client.del(challengeKey(purpose, phone));
-      await this.client.del(cooldownKey);
+      if (cooldownAcquired) {
+        await this.client.del(cooldownKey);
+      }
       const message = error instanceof Error ? error.message : "SMS delivery failed";
       throw new Error(`SMS delivery failed: ${message}`);
     }
@@ -275,7 +294,10 @@ export class OtpService {
         return {0, 'PROOF_EXPIRED'}
       end
 
-      redis.call('DEL', key)
+      proof.used = true
+      local ttl = math.floor((proof.expiresAt - now) / 1000)
+      if ttl < 1 then ttl = 1 end
+      redis.call('SET', key, cjson.encode(proof), 'EX', ttl)
       return {1, proof.phone}
     `;
 
@@ -295,7 +317,8 @@ export class OtpService {
       throw e;
     }
 
-    return { phone: result[2] as string, purpose: "registration" };
+    // Lua returns {1, proof.phone} => index 0 is status flag, index 1 is phone
+    return { phone: result[1] as string, purpose: "registration" };
   }
 
   async resetOtpStateForTests(): Promise<void> {

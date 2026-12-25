@@ -12,7 +12,8 @@ import assert from "node:assert/strict";
 import http from "http";
 import mongoose, { Types } from "mongoose";
 import { createApp } from "../src/app";
-import { Plan, Organisation, Hostel, User, StaffInvitation } from "../src/models";
+import { hashInviteToken } from "../src/routes/staff";
+import { Plan, Organisation, Hostel, User, StaffInvitation, Room, Bed } from "../src/models";
 import { signToken } from "../src/middleware/auth";
 import { captureSmsDeliveryForTests } from "../src/services/smsProvider";
 import { connectRedis, disconnectRedis, isRedisReady } from "../src/config/redis";
@@ -27,8 +28,10 @@ let orgAId = "";
 let orgBId = "";
 let hostelAId = "";
 let hostelBId = "";
+let ownerAId = "";
 let ownerAToken = "";
 let capturedInviteToken = "";
+let persistedInviteToken = "";
 
 async function api(
   path: string,
@@ -126,6 +129,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       active: true,
     });
 
+    ownerAId = ownerA._id.toString();
     ownerAToken = signToken({
       userId: ownerA._id.toString(),
       orgId: orgAId,
@@ -133,6 +137,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       name: "Owner A",
       phone: ownerA.phone,
       hostelIds: [hostelAId],
+      tokenVersion: 0,
     });
 
     const app = createApp();
@@ -371,11 +376,21 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.equal(res.data.invitation.role, "warden");
     assert.ok(capturedInviteToken);
     assert.equal(capturedInviteToken.length, 64);
+    persistedInviteToken = capturedInviteToken;
 
     const invitation = await StaffInvitation.findById(res.data.invitation.id);
     assert.ok(invitation);
-    assert.equal(invitation.token, capturedInviteToken);
+    assert.equal(invitation.tokenHash, hashInviteToken(persistedInviteToken));
     assert.ok(invitation.expiresAt > new Date());
+  });
+
+  it("8b. verifies invitation metadata publicly without exposing hashes", async () => {
+    const res = await api(`/api/staff/invite/verify?token=${encodeURIComponent(persistedInviteToken)}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.data.invitation.email, "jane@example.com");
+    assert.equal(res.data.invitation.role, "warden");
+    assert.equal(res.data.invitation.organisationName, "Org A Phase1C");
+    assert.equal(res.data.invitation.tokenHash, undefined);
   });
 
   it("9. rejects duplicate pending invitation for same email", async () => {
@@ -402,6 +417,8 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.ok(Array.isArray(res.data.invitations));
     assert.ok(res.data.invitations.length >= 1);
     assert.equal(res.data.invitations[0].email, "jane@example.com");
+    assert.equal(res.data.invitations[0].token, undefined);
+    assert.equal(res.data.invitations[0].tokenHash, undefined);
   });
 
   it("11. accepts invitation (public endpoint, no auth)", async () => {
@@ -409,32 +426,35 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       "/api/staff/invite/accept",
       {
         method: "POST",
-        body: { token: capturedInviteToken, password: "SecurePass123" },
+        body: { token: persistedInviteToken, password: "SecurePass123" },
       }
     );
     assert.equal(res.status, 201);
     assert.equal(res.data.user.role, "warden");
     assert.equal(res.data.user.phone, "9100000010");
 
-    // Invitation should be marked accepted
-    const invitation = await StaffInvitation.findOne({ token: capturedInviteToken });
+    // Invitation should be marked accepted (looked up by SHA-256 hash)
+    const invitation = await StaffInvitation.findOne({ tokenHash: hashInviteToken(persistedInviteToken) });
     assert.ok(invitation!.accepted);
     assert.ok(invitation!.usedAt);
   });
 
   it("12. rejects expired invitation", async () => {
-    // Create an expired invitation directly
-    const expiredInvitation = await StaffInvitation.create({
+    // Create an expired invitation directly using hashed token
+    await StaffInvitation.create({
       orgId: new Types.ObjectId(orgAId),
       hostelIds: [new Types.ObjectId(hostelAId)],
       email: "expired@example.com",
       phone: "9100000012",
       name: "Expired User",
       role: "guard",
-      token: "expired-token-123",
+      tokenHash: hashInviteToken("expired-token-123"),
       accepted: false,
       expiresAt: new Date(Date.now() - 86400000), // 1 day ago
     });
+
+    const verifyRes = await api("/api/staff/invite/verify?token=expired-token-123");
+    assert.equal(verifyRes.status, 410);
 
     const res = await api(
       "/api/staff/invite/accept",
@@ -447,18 +467,33 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.ok(res.data.error.includes("expired"));
   });
 
+  it("12b. allows re-inviting an email whose previous invitation expired", async () => {
+    const res = await api("/api/staff/invite", {
+      method: "POST",
+      token: ownerAToken,
+      body: {
+        name: "Expired User Retry",
+        email: "expired@example.com",
+        phone: "9100000099",
+        role: "guard",
+        hostelIds: [hostelAId],
+      },
+    });
+    assert.equal(res.status, 201);
+  });
+
   it("13. rejects reuse of already accepted invitation", async () => {
     const res = await api(
       "/api/staff/invite/accept",
       {
         method: "POST",
-        body: { token: capturedInviteToken, password: "SecurePass123" },
+        body: { token: persistedInviteToken, password: "SecurePass123" },
       }
     );
     assert.equal(res.status, 404);
   });
 
-  it("14. resends invitation SMS (Owner only)", async () => {
+  it("14. resends invitation SMS (Owner only) and rotates token", async () => {
     const newInvite = await StaffInvitation.create({
       orgId: new Types.ObjectId(orgAId),
       hostelIds: [new Types.ObjectId(hostelAId)],
@@ -466,7 +501,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       phone: "9100000013",
       name: "Resend User",
       role: "accountant",
-      token: "resend-token-123",
+      tokenHash: hashInviteToken("resend-token-123"),
       accepted: false,
       expiresAt: new Date(Date.now() + 7 * 86400000),
     });
@@ -480,9 +515,35 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     );
     assert.equal(res.status, 200);
     assert.equal(res.data.message, "Invitation re-sent via SMS.");
+    assert.ok(capturedInviteToken && capturedInviteToken !== "resend-token-123");
+    const updated = await StaffInvitation.findById(newInvite._id);
+    assert.equal(updated!.tokenHash, hashInviteToken(capturedInviteToken));
   });
 
-  it("15. revokes invitation (Owner only)", async () => {
+  it("15. revokes invitation (Owner only) and rejects invalid/cross-org IDs", async () => {
+    const badRes = await api("/api/staff/invitations/not-an-object-id", {
+      method: "DELETE",
+      token: ownerAToken,
+    });
+    assert.equal(badRes.status, 400);
+
+    const orgBInvite = await StaffInvitation.create({
+      orgId: new Types.ObjectId(orgBId),
+      hostelIds: [new Types.ObjectId(hostelBId)],
+      email: "orgb-inv@example.com",
+      phone: "9200000099",
+      name: "Org B Invitee",
+      role: "guard",
+      tokenHash: hashInviteToken("orgb-invite-token"),
+      accepted: false,
+      expiresAt: new Date(Date.now() + 7 * 86400000),
+    });
+    const crossRes = await api(`/api/staff/invitations/${orgBInvite._id}`, {
+      method: "DELETE",
+      token: ownerAToken,
+    });
+    assert.equal(crossRes.status, 404);
+
     const toRevoke = await StaffInvitation.create({
       orgId: new Types.ObjectId(orgAId),
       hostelIds: [new Types.ObjectId(hostelAId)],
@@ -490,7 +551,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       phone: "9100000014",
       name: "Revoke User",
       role: "guard",
-      token: "revoke-token-123",
+      tokenHash: hashInviteToken("revoke-token-123"),
       accepted: false,
       expiresAt: new Date(Date.now() + 7 * 86400000),
     });
@@ -592,17 +653,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.ok(reactivated!.active);
   });
 
-  it("20. rejects deactivating the only owner", async () => {
-    const res = await api(
-      `/api/staff/${new Types.ObjectId()}/deactivate`,
-      {
-        method: "POST",
-        token: ownerAToken,
-      }
-    );
-    // The ownerId used doesn't exist, so it'll be 404, not 403.
-    // But we want to test that deactivating the only owner is blocked.
-    // Create another owner first, then try to deactivate the original
+  it("20. rejects deactivating or demoting the only owner", async () => {
     const secondOwner = await User.create({
       orgId: new Types.ObjectId(orgAId),
       name: "Second Owner",
@@ -619,19 +670,28 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
         token: ownerAToken,
       }
     );
-    // Should succeed since ownerA is still active
     assert.equal(res2.status, 200);
 
-    // Now try to deactivate ownerA (the only remaining owner)
+    // Deactivating the sole remaining owner must return 403
     const res3 = await api(
-      `/api/staff/${ownerAToken && "000000000000000000000001"}`,
+      `/api/staff/${ownerAId}/deactivate`,
       {
         method: "POST",
         token: ownerAToken,
       }
     );
-    // Just verify the endpoint exists and handles the request
-    assert.ok([200, 400, 403, 404].includes(res3.status));
+    assert.equal(res3.status, 403);
+
+    // Demoting the sole remaining owner must return 403
+    const res4 = await api(
+      `/api/staff/${ownerAId}`,
+      {
+        method: "PATCH",
+        token: ownerAToken,
+        body: { role: "guard" },
+      }
+    );
+    assert.equal(res4.status, 403);
   });
 
   /* ==================== RBAC & Tenant Isolation ==================== */
@@ -724,7 +784,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
   /* ==================== Authentication ==================== */
 
   it("24. rejects login for deactivated staff", async () => {
-    const deactivated = await User.create({
+    await User.create({
       orgId: new Types.ObjectId(orgAId),
       name: "Deactivated User",
       phone: "9100000023",
@@ -739,5 +799,267 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       body: { phone: "9100000023", password: "password123" },
     });
     assert.equal(res.status, 401);
+  });
+
+  it("25. immediately revokes active JWTs on deactivation and keeps them revoked after reactivation", async () => {
+    const bcrypt = (await import("bcryptjs")).default;
+    const staff = await User.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Session Test Guard",
+      phone: "9100000030",
+      role: "guard",
+      hostelIds: [new Types.ObjectId(hostelAId)],
+      active: true,
+      tokenVersion: 0,
+      passwordHash: await bcrypt.hash("StrongPass99", 10),
+    });
+
+    const loginRes = await api("/api/auth/login", {
+      method: "POST",
+      body: { phone: "9100000030", password: "StrongPass99" },
+    });
+    assert.equal(loginRes.status, 200);
+    const oldToken = loginRes.data.token;
+
+    // Works before deactivation
+    const before = await api("/api/hostels", { token: oldToken });
+    assert.equal(before.status, 200);
+
+    // Deactivate
+    const deact = await api(`/api/staff/${staff._id}/deactivate`, { method: "POST", token: ownerAToken });
+    assert.equal(deact.status, 200);
+
+    // Existing JWT is immediately rejected
+    const afterDeact = await api("/api/hostels", { token: oldToken });
+    assert.equal(afterDeact.status, 401);
+    assert.equal(afterDeact.data.code, "ACCOUNT_DEACTIVATED");
+
+    // Reactivate — old pre-deactivation JWT MUST remain revoked
+    const react = await api(`/api/staff/${staff._id}/reactivate`, { method: "POST", token: ownerAToken });
+    assert.equal(react.status, 200);
+
+    const afterReact = await api("/api/hostels", { token: oldToken });
+    assert.equal(afterReact.status, 401);
+    assert.equal(afterReact.data.code, "SESSION_REVOKED");
+
+    // Fresh login succeeds with updated tokenVersion
+    const freshLogin = await api("/api/auth/login", {
+      method: "POST",
+      body: { phone: "9100000030", password: "StrongPass99" },
+    });
+    assert.equal(freshLogin.status, 200);
+    const afterFresh = await api("/api/hostels", { token: freshLogin.data.token });
+    assert.equal(afterFresh.status, 200);
+  });
+
+  it("26. revokes active JWTs on role change and enforces logout revocation", async () => {
+    const bcrypt = (await import("bcryptjs")).default;
+    const staff = await User.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Role Change Staff",
+      phone: "9100000031",
+      role: "warden",
+      hostelIds: [new Types.ObjectId(hostelAId)],
+      active: true,
+      tokenVersion: 0,
+      passwordHash: await bcrypt.hash("StrongPass99", 10),
+    });
+
+    const loginRes = await api("/api/auth/login", {
+      method: "POST",
+      body: { phone: "9100000031", password: "StrongPass99" },
+    });
+    const oldToken = loginRes.data.token;
+
+    // Owner demotes warden -> guard
+    const patchRes = await api(`/api/staff/${staff._id}`, {
+      method: "PATCH",
+      token: ownerAToken,
+      body: { role: "guard" },
+    });
+    assert.equal(patchRes.status, 200);
+
+    // Old JWT is immediately invalidated
+    const revoked = await api("/api/hostels", { token: oldToken });
+    assert.equal(revoked.status, 401);
+    assert.equal(revoked.data.code, "SESSION_REVOKED");
+
+    // Fresh login + logout invalidates session
+    const login2 = await api("/api/auth/login", {
+      method: "POST",
+      body: { phone: "9100000031", password: "StrongPass99" },
+    });
+    const token2 = login2.data.token;
+    const logoutRes = await api("/api/auth/logout", { method: "POST", token: token2 });
+    assert.equal(logoutRes.status, 200);
+    const afterLogout = await api("/api/hostels", { token: token2 });
+    assert.equal(afterLogout.status, 401);
+  });
+
+  it("27. GET /api/hostels/:id enforces org and staff assignment boundaries", async () => {
+    const own = await api(`/api/hostels/${hostelAId}`, { token: ownerAToken });
+    assert.equal(own.status, 200);
+    assert.equal(own.data.hostel._id, hostelAId);
+    assert.ok(own.data.hostel.bedStats);
+
+    const invalid = await api("/api/hostels/not-valid-id", { token: ownerAToken });
+    assert.equal(invalid.status, 400);
+
+    const otherHostelA = await Hostel.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Unassigned A Hostel",
+      code: "UNA1",
+      address: "Addr",
+      city: "Pune",
+    });
+    const scopedWarden = await User.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Scoped Warden",
+      phone: "9100000032",
+      role: "warden",
+      hostelIds: [new Types.ObjectId(hostelAId)],
+      active: true,
+    });
+    const scopedToken = signToken({
+      userId: scopedWarden._id.toString(),
+      orgId: orgAId,
+      role: "warden",
+      name: scopedWarden.name,
+      phone: scopedWarden.phone,
+      hostelIds: [hostelAId],
+      tokenVersion: 0,
+    });
+
+    const denied = await api(`/api/hostels/${otherHostelA._id}`, { token: scopedToken });
+    assert.equal(denied.status, 403);
+
+    // Scoped warden cannot see staff assigned only to otherHostelA
+    await User.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Other Hostel Guard",
+      phone: "9100000033",
+      role: "guard",
+      hostelIds: [otherHostelA._id],
+      active: true,
+    });
+    const listRes = await api("/api/staff", { token: scopedToken });
+    assert.equal(listRes.status, 200);
+    assert.ok(!listRes.data.staff.some((s: { phone: string }) => s.phone === "9100000033"));
+  });
+
+  it("28. rejects deactivating hostel with reserved or on-notice beds", async () => {
+    const hostel = await Hostel.create({
+      orgId: new Types.ObjectId(orgAId),
+      name: "Reserved Bed Hostel",
+      code: "RSV1",
+      address: "Addr",
+      city: "Pune",
+    });
+    const room = await Room.create({
+      orgId: new Types.ObjectId(orgAId),
+      hostelId: hostel._id,
+      floor: 1,
+      number: "R1",
+      sharing: 1,
+      baseRentPaise: 500000,
+    });
+    await Bed.create({
+      orgId: new Types.ObjectId(orgAId),
+      hostelId: hostel._id,
+      roomId: room._id,
+      label: "A",
+      status: "reserved",
+    });
+    const res = await api(`/api/hostels/${hostel._id}`, {
+      method: "DELETE",
+      token: ownerAToken,
+    });
+    assert.equal(res.status, 409);
+  });
+
+  it("29. blocks accepting invitation on a suspended organisation", async () => {
+    const plan = await Plan.findOne({ code: "trial" });
+    const suspOrg = await Organisation.create({
+      name: "Suspended Org",
+      slug: "suspended-org-phase1c",
+      planId: plan!._id,
+      subscriptionStatus: "suspended",
+      renewsAt: new Date(Date.now() + 86400000),
+      contactPhone: "9400000001",
+    });
+    const suspHostel = await Hostel.create({
+      orgId: suspOrg._id,
+      name: "Susp Hostel",
+      code: "SH1",
+      address: "Addr",
+      city: "Pune",
+    });
+    await StaffInvitation.create({
+      orgId: suspOrg._id,
+      hostelIds: [suspHostel._id],
+      email: "susp@example.com",
+      phone: "9400000002",
+      name: "Susp Invitee",
+      role: "guard",
+      tokenHash: hashInviteToken("suspended-org-token"),
+      accepted: false,
+      expiresAt: new Date(Date.now() + 86400000),
+    });
+
+    const acceptRes = await api("/api/staff/invite/accept", {
+      method: "POST",
+      body: { token: "suspended-org-token", password: "ValidPassword123" },
+    });
+    assert.equal(acceptRes.status, 403);
+  });
+
+  it("30. concurrent hostel creation enforces plan hostel limit atomically", async () => {
+    const singlePlan = await Plan.findOne({ code: "trial" });
+    const raceOrg = await Organisation.create({
+      name: "Race Org",
+      slug: "race-org-phase1c",
+      planId: singlePlan!._id,
+      subscriptionStatus: "trial",
+      renewsAt: new Date(Date.now() + 14 * 86400000),
+      contactPhone: "9500000001",
+    });
+    const raceOwner = await User.create({
+      orgId: raceOrg._id,
+      name: "Race Owner",
+      phone: "9500000002",
+      role: "owner",
+      hostelIds: [],
+      active: true,
+    });
+    const raceToken = signToken({
+      userId: raceOwner._id.toString(),
+      orgId: raceOrg._id.toString(),
+      role: "owner",
+      name: raceOwner.name,
+      phone: raceOwner.phone,
+      hostelIds: [],
+      tokenVersion: 0,
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }).map((_, i) =>
+        api("/api/hostels", {
+          method: "POST",
+          token: raceToken,
+          body: {
+            name: `Race Hostel ${i + 1}`,
+            code: `RH${i + 1}`,
+            address: "Addr",
+            city: "Pune",
+          },
+        })
+      )
+    );
+    const created = results.filter((r) => r.status === 201);
+    const rejected = results.filter((r) => r.status === 403);
+    assert.equal(created.length, 1);
+    assert.equal(rejected.length, 4);
+    const dbCount = await Hostel.countDocuments({ orgId: raceOrg._id, deleted: false });
+    assert.equal(dbCount, 1);
   });
 });

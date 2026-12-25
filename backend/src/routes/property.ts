@@ -64,21 +64,53 @@ router.get(
   })
 );
 
+/* GET single hostel with bed stats (scoped to org & staff assigned hostels) */
+router.get(
+  "/hostels/:id",
+  asyncHandler(async (req, res) => {
+    const hostelIdParam = String(req.params.id);
+    const hostelId = await assertHostelAccess(req, hostelIdParam);
+    const hostel = await Hostel.findOne({ _id: hostelId, deleted: false }).lean();
+    if (!hostel) {
+      res.status(404).json({ error: "Hostel not found" });
+      return;
+    }
+
+    const [totalBeds, occupied, onNotice, reserved, vacant, maintenance] = await Promise.all([
+      Bed.countDocuments({ hostelId: hostel._id }),
+      Bed.countDocuments({ hostelId: hostel._id, status: "occupied" }),
+      Bed.countDocuments({ hostelId: hostel._id, status: "on_notice" }),
+      Bed.countDocuments({ hostelId: hostel._id, status: "reserved" }),
+      Bed.countDocuments({ hostelId: hostel._id, status: "vacant" }),
+      Bed.countDocuments({ hostelId: hostel._id, status: "maintenance" }),
+    ]);
+
+    res.json({
+      hostel: {
+        ...hostel,
+        bedStats: { totalBeds, occupied, onNotice, reserved, vacant, maintenance },
+      },
+    });
+  })
+);
+
 /* ORG-2: Create hostel (Owner only) */
 router.post(
   "/hostels",
   requireRoles("owner"),
   asyncHandler(async (req, res) => {
     const schema = z.object({
-      name: z.string().min(2),
-      code: z.string().min(2).max(8),
-      address: z.string().min(2),
-      city: z.string().min(2),
+      name: z.string().trim().min(2).max(100),
+      code: z.string().trim().min(2).max(8).regex(/^[a-zA-Z0-9-]+$/, "Code must be alphanumeric"),
+      address: z.string().trim().min(2).max(250),
+      city: z.string().trim().min(2).max(80),
       type: z.enum(["boys", "girls", "coed"]).default("coed"),
-      curfewTime: z.string().default("22:30"),
+      curfewTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).default("22:30"),
+      mealOptOutCutoffHour: z.number().int().min(0).max(23).optional(),
     });
     const data = schema.parse(req.body);
     const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const upperCode = data.code.toUpperCase();
 
     const org = await Organisation.findById(orgId).populate("planId").lean();
     const plan = org?.planId as unknown as { hostelLimit: number; name: string } | undefined;
@@ -90,11 +122,36 @@ router.post(
       return;
     }
 
+    const dupCode = await Hostel.findOne({ orgId, code: upperCode }).lean();
+    if (dupCode) {
+      res.status(409).json({ error: `A hostel with code "${upperCode}" already exists in this organisation.` });
+      return;
+    }
+
     const hostel = await Hostel.create({
       orgId,
       ...data,
-      code: data.code.toUpperCase(),
+      code: upperCode,
     });
+
+    // Guard against concurrent hostel creation exceeding plan limit (works on standalone MongoDB)
+    if (plan && plan.hostelLimit !== -1) {
+      const activeHostels = await Hostel.find({ orgId, deleted: false })
+        .select("_id")
+        .sort({ createdAt: 1, _id: 1 })
+        .lean();
+      const rank = activeHostels.findIndex((h) => h._id.toString() === hostel._id.toString());
+      if (rank >= plan.hostelLimit) {
+        await Hostel.findByIdAndDelete(hostel._id);
+        res.status(403).json({
+          error: `Plan limit reached: ${plan.name} allows up to ${plan.hostelLimit} hostel(s). Please upgrade.`,
+        });
+        return;
+      }
+    }
+
+    // Keep owner's assigned hostelIds up to date
+    await User.findByIdAndUpdate(req.auth!.userId, { $addToSet: { hostelIds: hostel._id } });
 
     await logAudit({
       orgId,
@@ -210,11 +267,14 @@ router.delete(
       return;
     }
 
-    // Prevent deactivation if hostel has occupied beds
-    const occupiedBeds = await Bed.countDocuments({ hostelId: hostel._id, status: "occupied" });
-    if (occupiedBeds > 0) {
+    // Prevent deactivation if hostel has occupied, on-notice, or reserved beds, or active residents
+    const [activeBeds, activeResidents] = await Promise.all([
+      Bed.countDocuments({ hostelId: hostel._id, status: { $in: ["occupied", "on_notice", "reserved"] } }),
+      Resident.countDocuments({ hostelId: hostel._id, status: { $in: ["active", "on_notice"] } }),
+    ]);
+    if (activeBeds > 0 || activeResidents > 0) {
       res.status(409).json({
-        error: "Cannot deactivate hostel with occupied beds. Move out residents first.",
+        error: "Cannot deactivate hostel with occupied, on-notice, or reserved beds. Move out residents first.",
       });
       return;
     }
@@ -236,21 +296,7 @@ router.delete(
   })
 );
 
-/* ORG-2: Staff list & invite */
-router.get(
-  "/staff",
-  requireRoles("owner", "warden", "accountant"),
-  asyncHandler(async (req, res) => {
-    const filter = getOrgFilter(req);
-    const staff = await User.find({ orgId: filter.orgId, role: { $ne: "resident" } })
-      .populate("hostelIds", "name code")
-      .select("-passwordHash")
-      .sort({ createdAt: 1 })
-      .lean();
-    res.json({ staff });
-  })
-);
-
+/* ORG-2: Direct staff creation (Owner only; invitation flow lives in routes/staff.ts) */
 router.post(
   "/staff",
   requireRoles("owner"),

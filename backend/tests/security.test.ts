@@ -64,7 +64,7 @@ describe("Phase 1A Security & Multi-Tenant Integration Suite", () => {
     await mongoose.connect(process.env.MONGODB_URI!);
     await mongoose.connection.dropDatabase();
 
-    captureSmsDeliveryForTests((_phone, _purpose, otp) => {
+    captureSmsDeliveryForTests((_phone, otp, _purpose) => {
       capturedOtp = otp;
     });
 
@@ -227,9 +227,9 @@ describe("Phase 1A Security & Multi-Tenant Integration Suite", () => {
     await mongoose.disconnect();
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     capturedOtp = "";
-    resetOtpStateForTests();
+    await resetOtpStateForTests();
   });
 
   it("1 & 3. rejects OTP verification without an active challenge and rejects hardcoded 123456", async () => {

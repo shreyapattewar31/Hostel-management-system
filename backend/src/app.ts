@@ -55,12 +55,12 @@ export function createApp() {
   app.use("/api/auth", authRoutes);
   app.use("/api/admin", adminRoutes);
   app.use("/api/public", publicRoutes);
-  // Mount signed payment webhook explicitly before authenticated /api routers
+  // Mount signed payment webhook and public staff invite acceptance BEFORE authenticated /api routers
   app.post("/api/payments/razorpay-webhook", razorpayWebhookHandler);
-app.use("/api", propertyRoutes);
-app.use("/api", staffPublicRouter);
-app.use("/api", staffRouter);
-app.use("/api", residentsRoutes);
+  app.use("/api", staffPublicRouter);
+  app.use("/api", propertyRoutes);
+  app.use("/api", staffRouter);
+  app.use("/api", residentsRoutes);
   app.use("/api", billingRoutes);
   app.use("/api", operationsRoutes);
 

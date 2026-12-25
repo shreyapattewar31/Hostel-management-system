@@ -20,6 +20,8 @@ import { ResidentsView } from "./ResidentsView";
 import { BillingView } from "./BillingView";
 import { OperationsView } from "./OperationsView";
 import { CommunityView } from "./CommunityView";
+import { HostelsView } from "./HostelsView";
+import { StaffView } from "./StaffView";
 import { SuperAdminView } from "./SuperAdminView";
 import { ResidentPortalView } from "./ResidentPortalView";
 
@@ -30,14 +32,17 @@ interface HostelOption {
 }
 
 export function AppShell({
-  user,
-  org,
+  user: initialUser,
+  org: initialOrg,
   onLogout,
 }: {
   user: AuthUser;
   org: OrganisationInfo | null;
-  onLogout: () => void;
+  onLogout: (reason?: string) => void;
 }) {
+  const [user, setUser] = useState<AuthUser>(initialUser);
+  const [org, setOrg] = useState<OrganisationInfo | null>(initialOrg);
+
   const defaultTab =
     user.role === "super_admin"
       ? "admin"
@@ -52,15 +57,48 @@ export function AppShell({
   const [selectedHostelId, setSelectedHostelId] = useState("");
   const [planUsage, setPlanUsage] = useState<{ currentBeds: number; limit: number; percentUsed: number; planName: string } | null>(null);
 
-  useEffect(() => {
+  const refreshHostels = () => {
     if (user.role === "super_admin" || user.role === "resident") return;
     apiFetch<{ hostels: HostelOption[]; planUsage: typeof planUsage }>("/hostels")
       .then((d) => {
         setHostels(d.hostels || []);
         setPlanUsage(d.planUsage || null);
         if (d.hostels?.length === 1) setSelectedHostelId(d.hostels[0]._id);
+        else if (selectedHostelId && !d.hostels?.some((h) => h._id === selectedHostelId)) {
+          setSelectedHostelId("");
+        }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    const handleSessionInvalid = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      onLogout(detail || "Your session is no longer valid. Please sign in again.");
+    };
+    window.addEventListener("hms:session-invalid", handleSessionInvalid);
+
+    // Refresh live user/org state (catches deactivated staff, changed role, or suspended org immediately)
+    apiFetch<{ user: AuthUser & { _id?: string }; organisation: OrganisationInfo | null }>("/auth/me")
+      .then((d) => {
+        if (d.user) {
+          setUser({
+            ...d.user,
+            id: d.user.id || String(d.user._id || initialUser.id),
+            hostelIds: (d.user.hostelIds || []).map(String),
+          });
+        }
+        setOrg(d.organisation);
+      })
+      .catch(() => {});
+
+    return () => {
+      window.removeEventListener("hms:session-invalid", handleSessionInvalid);
+    };
+  }, []);
+
+  useEffect(() => {
+    refreshHostels();
   }, [user.role]);
 
   const navItems =
@@ -72,6 +110,8 @@ export function AppShell({
       ? [{ id: "operations", label: "Gate & Visitors", icon: ClipboardList }]
       : [
           { id: "overview", label: "Dashboard", icon: LayoutDashboard },
+          { id: "hostels", label: "Hostels", icon: Building2 },
+          { id: "staff", label: "Staff & Invites", icon: Users },
           { id: "beds", label: "Bed Map", icon: BedDouble },
           { id: "residents", label: "Residents & Leads", icon: Users },
           { id: "billing", label: "Billing & Receipts", icon: CreditCard },
@@ -79,6 +119,7 @@ export function AppShell({
           { id: "community", label: "Notices & Reports", icon: Bell },
         ];
 
+  const isOwner = user.role === "owner";
   const isReadOnly = org?.subscriptionStatus === "suspended" || org?.subscriptionStatus === "read_only";
   const canEditCore = !isReadOnly && (user.role === "owner" || user.role === "warden");
   const canEditBilling = !isReadOnly && (user.role === "owner" || user.role === "accountant" || user.role === "warden");
@@ -136,7 +177,14 @@ export function AppShell({
               <div className="text-sm font-semibold text-white truncate">{user.name}</div>
               <div className="text-[11px] text-indigo-400 uppercase font-semibold">{user.role.replace("_", " ")}</div>
             </div>
-            <button onClick={onLogout} title="Sign out" className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800">
+            <button
+              onClick={() => {
+                apiFetch("/auth/logout", { method: "POST" }).catch(() => {});
+                onLogout();
+              }}
+              title="Sign out"
+              className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+            >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
@@ -170,7 +218,13 @@ export function AppShell({
                 ))}
               </select>
             )}
-            <button onClick={onLogout} className="md:hidden px-3 py-1.5 text-xs border rounded-lg">
+            <button
+              onClick={() => {
+                apiFetch("/auth/logout", { method: "POST" }).catch(() => {});
+                onLogout();
+              }}
+              className="md:hidden px-3 py-1.5 text-xs border rounded-lg"
+            >
               Sign Out
             </button>
           </div>
@@ -194,6 +248,15 @@ export function AppShell({
           {activeTab === "admin" && <SuperAdminView />}
           {activeTab === "portal" && <ResidentPortalView user={user} />}
           {activeTab === "overview" && <OverviewView hostelId={selectedHostelId} onNavigate={setActiveTab} />}
+          {activeTab === "hostels" && (
+            <HostelsView
+              isOwner={isOwner}
+              isReadOnly={isReadOnly}
+              hostelLimit={org?.planId?.hostelLimit}
+              onHostelsChanged={refreshHostels}
+            />
+          )}
+          {activeTab === "staff" && <StaffView isOwner={isOwner} isReadOnly={isReadOnly} />}
           {activeTab === "beds" && <BedMapView hostelId={selectedHostelId} canEdit={canEditCore} />}
           {activeTab === "residents" && <ResidentsView hostelId={selectedHostelId} canEdit={canEditCore} />}
           {activeTab === "billing" && <BillingView hostelId={selectedHostelId} canEdit={canEditBilling} />}

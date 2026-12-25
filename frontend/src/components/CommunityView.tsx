@@ -1,14 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Bell, Download, Printer, Utensils, Users } from "lucide-react";
-import { apiFetch, exportToCsv, formatDateTime, formatINR } from "@/lib/api";
+import { Bell, Download, Printer, Utensils } from "lucide-react";
+import { apiFetch, exportToCsv, formatDateTime } from "@/lib/api";
 
 export function CommunityView({ hostelId, canEdit }: { hostelId: string; canEdit: boolean }) {
-  const [subTab, setSubTab] = useState<"notices" | "menu" | "reports" | "staff">("notices");
+  const [subTab, setSubTab] = useState<"notices" | "menu" | "reports">("notices");
   const [notices, setNotices] = useState<Array<{ _id: string; title: string; body: string; audienceType: string; audienceValue?: string; readBy: Array<unknown>; createdAt: string }>>([]);
   const [menu, setMenu] = useState<{ weekStart: string; days: Array<{ day: string; breakfast: string; lunch: string; dinner: string }> } | null>(null);
-  const [staff, setStaff] = useState<Array<{ _id: string; name: string; phone: string; role: string; hostelIds: Array<{ name: string }> }>>([]);
   const [noticeForm, setNoticeForm] = useState({ title: "", body: "", audienceType: "hostel", audienceValue: "" });
   const [msg, setMsg] = useState("");
 
@@ -16,7 +15,6 @@ export function CommunityView({ hostelId, canEdit }: { hostelId: string; canEdit
     const q = hostelId ? `?hostelId=${hostelId}` : "";
     apiFetch<{ notices: typeof notices }>(`/notices${q}`).then((d) => setNotices(d.notices || [])).catch(() => {});
     apiFetch<{ menu: typeof menu }>(`/menu${q}`).then((d) => setMenu(d.menu || null)).catch(() => {});
-    apiFetch<{ staff: typeof staff }>(`/staff`).then((d) => setStaff(d.staff || [])).catch(() => {});
   };
 
   useEffect(() => {
@@ -55,7 +53,7 @@ export function CommunityView({ hostelId, canEdit }: { hostelId: string; canEdit
   return (
     <div className="space-y-5">
       <div className="flex gap-1 bg-white p-1 rounded-lg border border-slate-200 w-fit">
-        {(["notices", "menu", "reports", "staff"] as const).map((t) => (
+        {(["notices", "menu", "reports"] as const).map((t) => (
           <button
             key={t}
             onClick={() => setSubTab(t)}
@@ -156,34 +154,6 @@ export function CommunityView({ hostelId, canEdit }: { hostelId: string; canEdit
               </button>
             </div>
           </div>
-        </div>
-      )}
-
-      {subTab === "staff" && (
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-100 flex items-center gap-2 font-bold text-sm">
-            <Users className="w-4 h-4 text-indigo-600" /> Staff & Assigned Hostels (ORG-2)
-          </div>
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-              <tr>
-                <th className="text-left px-4 py-3">Name</th>
-                <th className="text-left px-4 py-3">Role</th>
-                <th className="text-left px-4 py-3">Phone</th>
-                <th className="text-left px-4 py-3">Assigned Hostels</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {staff.map((s) => (
-                <tr key={s._id}>
-                  <td className="px-4 py-3 font-semibold">{s.name}</td>
-                  <td className="px-4 py-3"><span className="px-2 py-0.5 text-xs font-semibold uppercase bg-indigo-50 text-indigo-700 rounded-full">{s.role}</span></td>
-                  <td className="px-4 py-3 text-xs">{s.phone}</td>
-                  <td className="px-4 py-3 text-xs text-slate-600">{s.hostelIds?.map((h) => h.name).join(", ") || "All"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         </div>
       )}
     </div>

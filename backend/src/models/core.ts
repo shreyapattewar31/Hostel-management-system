@@ -105,6 +105,8 @@ export interface IUser {
   hostelIds: Types.ObjectId[];
   residentId?: Types.ObjectId;
   active: boolean;
+  tokenVersion: number;
+  deactivatedAt?: Date;
   twoFactorEnabled: boolean;
   createdAt: Date;
 }
@@ -124,6 +126,8 @@ const userSchema = new Schema<IUser>(
     hostelIds: [{ type: Schema.Types.ObjectId, ref: "Hostel" }],
     residentId: { type: Schema.Types.ObjectId, ref: "Resident" },
     active: { type: Boolean, default: true },
+    tokenVersion: { type: Number, default: 0 },
+    deactivatedAt: { type: Date },
     twoFactorEnabled: { type: Boolean, default: false },
   },
   { timestamps: true }
@@ -470,7 +474,7 @@ allotmentSchema.index(
 
 export const Allotment = mongoose.model<IAllotment>("Allotment", allotmentSchema);
 
-/* 10. Staff Invitations (single-use, expiring tokens) */
+/* 10. Staff Invitations (single-use, expiring, SHA-256 hashed tokens) */
 export interface IStaffInvitation {
   _id: Types.ObjectId;
   orgId: Types.ObjectId;
@@ -479,10 +483,11 @@ export interface IStaffInvitation {
   phone: string;
   name: string;
   role: Role;
-  token: string; // single-use, unguessable
+  tokenHash: string; // SHA-256 hash of single-use invite token (never stored in plaintext)
   accepted: boolean;
   usedAt?: Date;
   expiresAt: Date;
+  invitedBy?: Types.ObjectId;
   createdAt: Date;
 }
 
@@ -498,14 +503,18 @@ const staffInvitationSchema = new Schema<IStaffInvitation>(
       enum: ["warden", "accountant", "guard"],
       required: true,
     },
-    token: { type: String, required: true, unique: true, index: true },
+    tokenHash: { type: String, required: true, unique: true, index: true },
     accepted: { type: Boolean, default: false },
     usedAt: { type: Date },
     expiresAt: { type: Date, required: true, expires: 0 },
+    invitedBy: { type: Schema.Types.ObjectId, ref: "User" },
   },
   { timestamps: true }
 );
 
-staffInvitationSchema.index({ orgId: 1, email: 1 }, { unique: true, partialFilterExpression: { accepted: { $eq: false } } });
+staffInvitationSchema.index(
+  { orgId: 1, email: 1 },
+  { unique: true, partialFilterExpression: { accepted: { $eq: false } } }
+);
 
 export const StaffInvitation = mongoose.model<IStaffInvitation>("StaffInvitation", staffInvitationSchema);

@@ -10,6 +10,7 @@ import {
   Invoice,
   Resident,
   Room,
+  User,
 } from "../models";
 import { assertHostelAccess, getOrgFilter, requireAuth, requireRoles } from "../middleware/auth";
 import { asyncHandler, calculateAgeYears, generateDocNumber, generateResidentQrCode, maskAadhaar } from "../utils/helpers";
@@ -144,17 +145,55 @@ router.get(
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const status = req.query.status as string | undefined;
-    const filter = getOrgFilter(req, hostelId);
-    if (status) filter.status = status;
 
-    // Residents can only see their own profile
+    // Residents can only see their own profile  
     if (req.auth!.role === "resident") {
       if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
         res.status(403).json({ error: "Resident profile is not linked to this account" });
         return;
       }
-      filter._id = new Types.ObjectId(req.auth!.residentId);
+      const resident = await Resident.findById(new Types.ObjectId(req.auth!.residentId))
+        .populate("hostelId", "name code curfewTime billingSettings")
+        .populate("currentRoomId", "number floor baseRentPaise sharing")
+        .populate("currentBedId", "label status")
+        .lean();
+      
+      if (!resident) {
+        res.status(404).json({ error: `Resident not found with ID ${req.auth!.residentId}` });
+        return;
+      }
+
+      // Attach deposit and invoices
+      const [deposit, openInvoices] = await Promise.all([
+        Deposit.findOne({ residentId: resident._id }).lean(),
+        Invoice.find({
+          residentId: resident._id,
+          status: { $in: ["unpaid", "partial"] },
+        })
+          .select("totalPaise paidPaise lateFeePaise")
+          .lean(),
+      ]);
+      
+      const openDuesPaise = openInvoices.reduce(
+        (sum, inv) => sum + Math.max(0, inv.totalPaise + inv.lateFeePaise - inv.paidPaise),
+        0
+      );
+
+      const enriched = {
+        ...resident,
+        isMinor: calculateAgeYears(new Date(resident.dob)) < 18,
+        depositHeldPaise: deposit?.status === "held" ? deposit.heldPaise : 0,
+        depositStatus: deposit?.status ?? "none",
+        openDuesPaise,
+      };
+
+      res.json({ residents: [enriched] });
+      return;
     }
+
+    // For staff, use org filter
+    const filter = getOrgFilter(req, hostelId);
+    if (status) filter.status = status;
 
     const residents = await Resident.find(filter)
       .populate("hostelId", "name code curfewTime billingSettings")
@@ -194,6 +233,7 @@ router.get(
 );
 
 /* RES-3 & RES-4: Onboard & Check-in Resident (enforces guardian consent for minors < 18) */
+/* Phase 1D: Automatically create and link resident user account during check-in */
 router.post(
   "/residents/check-in",
   requireRoles("owner", "warden"),
@@ -261,6 +301,22 @@ router.post(
       data.depositRupees !== undefined
         ? rupeesToPaise(data.depositRupees)
         : monthlyRentPaise * (hostel.billingSettings.securityDepositMonths || 2);
+
+    // Phase 1D: Prevent duplicate resident accounts for the same phone in this org
+    const existingResident = await Resident.findOne({
+      orgId,
+      phone: data.phone,
+      status: { $ne: "moved_out" },
+    }).lean();
+
+    if (existingResident) {
+      res.status(409).json({
+        error: "A resident with this phone number is already active in this organisation. Transfer or move-out the existing resident first.",
+        code: "RESIDENT_ALREADY_EXISTS",
+        existingResidentId: existingResident._id.toString(),
+      });
+      return;
+    }
 
     const resident = await Resident.create({
       orgId,
@@ -368,6 +424,41 @@ router.post(
       );
     }
 
+    // Phase 1D: Automatically create resident user account for OTP login
+    // Check if a user account already exists for this phone in this org
+    const existingUser = await User.findOne({
+      orgId,
+      phone: data.phone,
+    });
+
+    let residentUserCreated = false;
+    if (!existingUser) {
+      // Create new resident user account (no password, OTP login only)
+      await User.create({
+        orgId,
+        name: data.name,
+        phone: data.phone,
+        email: data.email || undefined,
+        role: "resident",
+        hostelIds: [hostel._id],
+        residentId: resident._id,
+        active: true,
+        tokenVersion: 0,
+        twoFactorEnabled: false,
+      });
+      residentUserCreated = true;
+    } else {
+      // Link existing user account to resident (if not already linked)
+      if (!existingUser.residentId) {
+        await User.findByIdAndUpdate(existingUser._id, {
+          residentId: resident._id,
+          hostelIds: Array.from(new Set([...(existingUser.hostelIds || []), hostel._id])),
+          role: "resident",
+          active: true,
+        });
+      }
+    }
+
     await logAudit({
       orgId,
       userId: req.auth!.userId,
@@ -375,10 +466,21 @@ router.post(
       action: "RESIDENT_CHECKED_IN",
       entity: "resident",
       entityId: resident._id.toString(),
-      after: { name: resident.name, room: room.number, bed: bed.label, age, depositPaise },
+      after: {
+        name: resident.name,
+        room: room.number,
+        bed: bed.label,
+        age,
+        depositPaise,
+        userAccountCreated: residentUserCreated,
+      },
     });
 
-    res.status(201).json({ resident, joiningInvoice: invoice });
+    res.status(201).json({
+      resident,
+      joiningInvoice: invoice,
+      residentUserCreated,
+    });
   })
 );
 
@@ -501,7 +603,7 @@ router.get(
   })
 );
 
-/* RES-5: Finalize move-out (inspect -> settle deposit -> release bed) */
+/* RES-5: Finalize move-out (inspect -> settle deposit -> release bed -> deactivate resident user) */
 router.post(
   "/residents/:id/move-out",
   requireRoles("owner", "warden", "accountant"),
@@ -583,6 +685,22 @@ router.post(
     resident.currentRoomId = undefined;
     await resident.save();
 
+    // Phase 1D: Deactivate resident user account after move-out
+    // Increment tokenVersion to revoke all existing JWT sessions
+    if (resident.orgId) {
+      const residentUser = await User.findOne({
+        orgId: resident.orgId,
+        residentId: resident._id,
+      });
+      if (residentUser) {
+        await User.findByIdAndUpdate(residentUser._id, {
+          active: false,
+          deactivatedAt: new Date(),
+          $inc: { tokenVersion: 1 },
+        });
+      }
+    }
+
     await logAudit({
       orgId: resident.orgId,
       userId: req.auth!.userId,
@@ -594,6 +712,135 @@ router.post(
     });
 
     res.json({ message: "Move-out settled and bed released", settlement: calc, deposit });
+  })
+);
+
+/* Phase 1D: Transfer resident to another room/hostel (handles account linking) */
+router.post(
+  "/residents/:id/transfer",
+  requireRoles("owner", "warden"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      newBedId: z.string(),
+      reason: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+    const filter = getOrgFilter(req);
+
+    const resident = await Resident.findOne({ _id: req.params.id, ...filter });
+    if (!resident) {
+      res.status(404).json({ error: "Resident not found" });
+      return;
+    }
+
+    if (resident.status !== "active") {
+      res.status(409).json({
+        error: `Cannot transfer resident in ${resident.status} status`,
+        code: "INVALID_RESIDENT_STATUS",
+      });
+      return;
+    }
+
+    const newBed = await Bed.findOne({ _id: data.newBedId, orgId: filter.orgId });
+    if (!newBed) {
+      res.status(404).json({ error: "New bed not found" });
+      return;
+    }
+
+    if (newBed.status !== "vacant") {
+      res.status(409).json({ error: `New bed is currently ${newBed.status} and cannot be allotted.` });
+      return;
+    }
+
+    const newRoom = await Room.findById(newBed.roomId).lean();
+    if (!newRoom) {
+      res.status(404).json({ error: "New room not found" });
+      return;
+    }
+
+    // End current allotment
+    const currentAllotment = await Allotment.findOne({
+      residentId: resident._id,
+      status: "active",
+    });
+
+    if (currentAllotment) {
+      currentAllotment.status = "transferred";
+      currentAllotment.to = new Date();
+      currentAllotment.transferReason = data.reason || "Room transfer";
+      await currentAllotment.save();
+
+      // Release old bed
+      if (resident.currentBedId) {
+        await Bed.findByIdAndUpdate(resident.currentBedId, {
+          status: "vacant",
+          $unset: { currentResidentId: "" },
+        });
+      }
+    }
+
+    // Create new allotment
+    const monthlyRentPaise = newBed.rentOverridePaise ?? newRoom.baseRentPaise;
+    await Allotment.create({
+      orgId: resident.orgId,
+      hostelId: newBed.hostelId,
+      residentId: resident._id,
+      bedId: newBed._id,
+      roomId: newBed.roomId,
+      rentPaise: monthlyRentPaise,
+      from: new Date(),
+      status: "active",
+    });
+
+    // Update resident
+    resident.currentBedId = newBed._id;
+    resident.currentRoomId = newBed.roomId;
+
+    // Phase 1D: If transferring to a different hostel, update user's hostelIds
+    if (!resident.hostelId.equals(newBed.hostelId)) {
+      resident.hostelId = newBed.hostelId;
+
+      // Update user account with new hostel
+      if (resident.orgId) {
+        const residentUser = await User.findOne({
+          orgId: resident.orgId,
+          residentId: resident._id,
+        });
+        if (residentUser) {
+          const hostelIds = Array.from(
+            new Set([
+              ...(residentUser.hostelIds || []).map((id) => id.toString()),
+              newBed.hostelId.toString(),
+            ])
+          ).map((id) => new Types.ObjectId(id));
+
+          await User.findByIdAndUpdate(residentUser._id, {
+            hostelIds,
+          });
+        }
+      }
+    }
+
+    await resident.save();
+
+    // Mark new bed as occupied
+    newBed.status = "occupied";
+    newBed.currentResidentId = resident._id;
+    newBed.reservedForName = undefined;
+    newBed.reservedUntil = undefined;
+    await newBed.save();
+
+    await logAudit({
+      orgId: resident.orgId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "RESIDENT_TRANSFERRED",
+      entity: "resident",
+      entityId: resident._id.toString(),
+      after: { newRoom: newRoom.number, newBed: newBed.label, reason: data.reason },
+    });
+
+    res.json({ message: "Resident transferred successfully", resident });
   })
 );
 

@@ -71,9 +71,12 @@ export class Msg91SmsProvider implements SmsProvider {
     const normalizedPhone = phone.startsWith("+91") ? phone.slice(1) : phone;
     const toNumber = normalizedPhone.startsWith("91") ? normalizedPhone : `91${normalizedPhone}`;
 
-    const message = purpose === "signup"
-      ? `Your HostelFlow owner registration OTP is ${otp}. Valid for ${env.otpExpirySeconds / 60} minutes. Do not share this code.`
-      : `Your HostelFlow login OTP is ${otp}. Valid for ${env.otpExpirySeconds / 60} minutes. Do not share this code.`;
+    const message =
+      purpose === "signup"
+        ? `Your HostelFlow owner registration OTP is ${otp}. Valid for ${env.otpExpirySeconds / 60} minutes. Do not share this code.`
+        : purpose === "invitation"
+        ? `You have been invited to join HostelFlow. Use your invitation link/token to activate your account.`
+        : `Your HostelFlow login OTP is ${otp}. Valid for ${env.otpExpirySeconds / 60} minutes. Do not share this code.`;
 
     const body = {
       sender: env.msg91SenderId,

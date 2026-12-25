@@ -160,6 +160,13 @@ describe("Phase 1B – Redis Cloud, OTP, SMS, Owner Registration", () => {
       role: "resident",
       hostelIds: [hostelA._id],
     });
+    await User.create({
+      orgId: orgA._id,
+      name: "OTP Test User 13 (Concurrent Verify)",
+      phone: "9100000013",
+      role: "resident",
+      hostelIds: [hostelA._id],
+    });
 
     ownerAToken = signToken({ userId: ownerA._id.toString(), orgId: orgAId, role: "owner", name: "Owner A", phone: ownerA.phone, hostelIds: [hostelAId] });
     residentAToken = signToken({ userId: residentA._id.toString(), orgId: orgAId, role: "resident", name: "Resident A", phone: residentA.phone, hostelIds: [hostelAId] });
@@ -889,22 +896,29 @@ describe("Phase 1B – Redis Cloud, OTP, SMS, Owner Registration", () => {
       },
     });
 
-    // Try to register again with same phone
+    // Try to register again with same phone:
+    // /signup/request-otp intentionally returns a generic 200 without creating a new OTP challenge (anti-enumeration).
+    let secondOtpSent = false;
     captureSmsDeliveryForTests((_phone, otp) => {
+      secondOtpSent = true;
       capturedOtp = otp;
     });
-    await api("/api/auth/signup/request-otp", {
+    const req2 = await api("/api/auth/signup/request-otp", {
       method: "POST",
       body: { phone: "9100000026" },
     });
+    assert.equal(req2.status, 200);
+    assert.equal(secondOtpSent, false);
+
+    // No new challenge exists, so verify-otp rejects safely with 401
     const verifyRes2 = await api("/api/auth/signup/verify-otp", {
       method: "POST",
-      body: { phone: "9100000026", otp: capturedOtp },
+      body: { phone: "9100000026", otp: capturedOtp || "000000" },
     });
-    assert.equal(verifyRes2.status, 200);
-    const secondProofId = verifyRes2.data.proofId;
+    assert.equal(verifyRes2.status, 401);
 
-    const res = await api("/api/auth/signup", {
+    // Reusing the original proof is rejected with PROOF_USED
+    const reuseRes = await api("/api/auth/signup", {
       method: "POST",
       body: {
         orgName: "Test Org 26b",
@@ -914,10 +928,15 @@ describe("Phase 1B – Redis Cloud, OTP, SMS, Owner Registration", () => {
         password: "password123",
         city: "Pune",
         firstHostelName: "Test Hostel 26b",
-        proofId: secondProofId,
+        proofId: firstProofId,
       },
     });
-    assert.equal(res.status, 409);
+    assert.equal(reuseRes.status, 401);
+    assert.equal(reuseRes.data.code, "PROOF_USED");
+
+    // Exactly one owner account exists in MongoDB for this phone
+    const users = await User.countDocuments({ phone: "9100000026" });
+    assert.equal(users, 1);
   });
 
   it("38. concurrent registration does not create duplicate records", async () => {

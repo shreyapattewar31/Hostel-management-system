@@ -80,7 +80,20 @@ export async function apiFetch<T = Record<string, unknown>>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    if (
+      res.status === 401 &&
+      typeof window !== "undefined" &&
+      (data.code === "ACCOUNT_DEACTIVATED" || data.code === "SESSION_REVOKED")
+    ) {
+      window.dispatchEvent(new CustomEvent("hms:session-invalid", { detail: data.error }));
+    }
+    const err = new Error(data.error || `Request failed (${res.status})`) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = res.status;
+    err.code = data.code;
+    throw err;
   }
   return data as T;
 }

@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Building2, KeyRound, ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { Building2, KeyRound, ShieldCheck, Smartphone } from "lucide-react";
 import { apiFetch, AuthUser, clearSession, loadSession, OrganisationInfo, saveSession } from "@/lib/api";
 import { AppShell } from "@/components/AppShell";
 
@@ -17,7 +18,7 @@ const DEMO_ROLES = [
   { label: "Super Admin", sub: "Platform Console (Orgs & Plans)", phone: "9999999999", color: "border-rose-200 hover:bg-rose-50" },
 ];
 
-type Mode = "otp" | "verify" | "signup";
+type Mode = "otp" | "password" | "verify" | "signup";
 
 export default function HomePage() {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -26,10 +27,11 @@ export default function HomePage() {
 
   const [mode, setMode] = useState<Mode>("otp");
   const [phone, setPhone] = useState("");
+  const [password, setPassword] = useState("");
   const [otp, setOtp] = useState("");
   const [otpSentMsg, setOtpSentMsg] = useState("");
   const [resendSeconds, setResendSeconds] = useState(0);
-  const [resendTimer, setResendTimer] = useState<ReturnType<typeof setInterval> | null>(null);
+  const resendTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [signup, setSignup] = useState({
     orgName: "",
     ownerName: "",
@@ -53,21 +55,25 @@ export default function HomePage() {
 
   useEffect(() => {
     return () => {
-      if (resendTimer) clearInterval(resendTimer);
+      if (resendTimerRef.current) clearInterval(resendTimerRef.current);
     };
-  }, [resendTimer]);
+  }, []);
 
   const startResendCountdown = (seconds: number) => {
     setResendSeconds(seconds);
-    if (resendTimer) clearInterval(resendTimer);
-    const timer = setInterval(() => {
-      setResendSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
-      if (resendSeconds <= 1) {
-        clearInterval(timer);
-        setResendTimer(null);
-      }
+    if (resendTimerRef.current) clearInterval(resendTimerRef.current);
+    resendTimerRef.current = setInterval(() => {
+      setResendSeconds((prev) => {
+        if (prev <= 1) {
+          if (resendTimerRef.current) {
+            clearInterval(resendTimerRef.current);
+            resendTimerRef.current = null;
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
     }, 1000);
-    setResendTimer(timer);
   };
 
   const requestOtp = async (targetPhone: string, purpose: "login" | "signup" = "login") => {
@@ -101,6 +107,28 @@ export default function HomePage() {
         {
           method: "POST",
           body: JSON.stringify({ phone: targetPhone, otp: targetOtp, purpose: "login" }),
+        }
+      );
+      saveSession(data.token, data.user, data.organisation);
+      setUser(data.user);
+      setOrg(data.organisation);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loginWithPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ token: string; user: AuthUser; organisation: OrganisationInfo | null }>(
+        "/auth/login",
+        {
+          method: "POST",
+          body: JSON.stringify({ phone, password }),
         }
       );
       saveSession(data.token, data.user, data.organisation);
@@ -164,10 +192,11 @@ export default function HomePage() {
       <AppShell
         user={user}
         org={org}
-        onLogout={() => {
+        onLogout={(reason) => {
           clearSession();
           setUser(null);
           setOrg(null);
+          if (reason) setError(reason);
         }}
       />
     );
@@ -199,28 +228,67 @@ export default function HomePage() {
 
         {/* Right: Auth Form & Quick Demo Switcher */}
         <div className="p-8 space-y-5">
-          <div className="flex gap-2 bg-slate-100 p-1 rounded-lg">
+          <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
             <button
-              onClick={() => setMode("otp")}
+              onClick={() => { setError(""); setOtpSentMsg(""); setMode("otp"); }}
               className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "otp" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
             >
-              Sign In (Mobile OTP)
+              Mobile OTP
             </button>
             <button
-              onClick={() => setMode("otp")}
-              className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "otp" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
+              onClick={() => { setError(""); setOtpSentMsg(""); setMode("password"); }}
+              className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "password" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
             >
-              Start 14-Day Free Trial
+              Password
+            </button>
+            <button
+              onClick={() => { setError(""); setOtpSentMsg(""); setMode("verify"); }}
+              className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "verify" || mode === "signup" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
+            >
+              Free Trial
             </button>
           </div>
 
           {error && <div className="p-3 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs">{error}</div>}
 
           {otpSentMsg && (
-            <p className="text-[11px] text-emerald-700 mt-1">{otpSentMsg}</p>
+            <p className="text-[11px] text-emerald-700">{otpSentMsg}</p>
           )}
 
-          {mode === "otp" ? (
+          {mode === "password" ? (
+            <form onSubmit={loginWithPassword} className="space-y-3">
+              <div>
+                <label className="text-xs font-medium text-slate-700">Mobile Number</label>
+                <input
+                  required
+                  placeholder="10-digit mobile number"
+                  className="w-full mt-1 px-3 py-2 border rounded-lg text-sm"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700">Password</label>
+                <input
+                  required
+                  type="password"
+                  placeholder="Enter your password"
+                  className="w-full mt-1 px-3 py-2 border rounded-lg text-sm"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </div>
+              <button disabled={busy} type="submit" className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold">
+                {busy ? "Signing in..." : "Sign In"}
+              </button>
+              <p className="text-[11px] text-slate-500 text-center">
+                Invited staff?{" "}
+                <Link href="/invite/accept" className="text-indigo-600 font-semibold hover:underline">
+                  Activate your account
+                </Link>
+              </p>
+            </form>
+          ) : mode === "otp" ? (
             <>
               <form
                 onSubmit={(e) => {
@@ -257,7 +325,6 @@ export default function HomePage() {
                       {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Send OTP"}
                     </button>
                   </div>
-                  {otpSentMsg && <p className="text-[11px] text-emerald-700 mt-1">{otpSentMsg}</p>}
                 </div>
                 <button disabled={busy} type="submit" className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold">
                   {busy ? "Signing in..." : "Sign In"}
@@ -289,14 +356,30 @@ export default function HomePage() {
           ) : mode === "verify" ? (
             <div className="space-y-3">
               <div>
-                <label className="text-xs font-medium text-slate-700">Verify Mobile Number</label>
-                <p className="text-xs text-slate-500">{phone}</p>
+                <label className="text-xs font-medium text-slate-700">Mobile Number to Verify</label>
+                <div className="flex gap-2 mt-1">
+                  <input
+                    required
+                    placeholder="10-digit mobile number"
+                    className="flex-1 px-3 py-2 border rounded-lg text-sm"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !phone || resendSeconds > 0}
+                    onClick={() => requestOtp(phone, "signup")}
+                    className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap"
+                  >
+                    {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Send OTP"}
+                  </button>
+                </div>
               </div>
               <div className="space-y-2">
                 <label className="text-xs font-medium text-slate-700">Enter 6-digit OTP</label>
                 <input
                   required
-                  maxLength="6"
+                  maxLength={6}
                   className="w-full px-3 py-2 border rounded-lg text-sm font-mono tracking-widest"
                   value={otp}
                   onChange={(e) => setOtp(e.target.value)}

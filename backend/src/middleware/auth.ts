@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { Types } from "mongoose";
 import { env } from "../config/env";
-import { Hostel, Organisation, Role } from "../models";
+import { Hostel, Organisation, Role, User } from "../models";
 
 export interface AuthContext {
   userId: string;
@@ -12,6 +12,7 @@ export interface AuthContext {
   phone: string;
   hostelIds: string[];
   residentId?: string;
+  tokenVersion?: number;
 }
 
 declare global {
@@ -46,11 +47,50 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
     const token = header.slice(7);
     const decoded = jwt.verify(token, env.jwtSecret) as AuthContext;
-    req.auth = decoded;
+
+    // Live DB check: enforce account deactivation, session revocation (tokenVersion),
+    // and reflect immediate role / hostel assignment changes.
+    if (!decoded.userId || !Types.ObjectId.isValid(decoded.userId)) {
+      res.status(401).json({ error: "Invalid token payload" });
+      return;
+    }
+
+    const dbUser = await User.findById(decoded.userId)
+      .select("active role orgId name phone hostelIds residentId tokenVersion")
+      .lean();
+
+    if (!dbUser || !dbUser.active) {
+      res.status(401).json({
+        error: "Account is deactivated or no longer exists",
+        code: "ACCOUNT_DEACTIVATED",
+      });
+      return;
+    }
+
+    const currentVersion = dbUser.tokenVersion ?? 0;
+    const tokenVersion = decoded.tokenVersion ?? 0;
+    if (tokenVersion !== currentVersion) {
+      res.status(401).json({
+        error: "Session has been revoked. Please sign in again.",
+        code: "SESSION_REVOKED",
+      });
+      return;
+    }
+
+    req.auth = {
+      userId: dbUser._id.toString(),
+      orgId: dbUser.orgId?.toString(),
+      role: dbUser.role,
+      name: dbUser.name,
+      phone: dbUser.phone,
+      hostelIds: (dbUser.hostelIds || []).map((id) => id.toString()),
+      residentId: dbUser.residentId?.toString(),
+      tokenVersion: currentVersion,
+    };
 
     // If org user, check org status for suspension / read-only enforcement (ORG-4)
-    if (decoded.role !== "super_admin" && decoded.orgId) {
-      const org = await Organisation.findById(decoded.orgId).select("subscriptionStatus").lean();
+    if (req.auth.role !== "super_admin" && req.auth.orgId) {
+      const org = await Organisation.findById(req.auth.orgId).select("subscriptionStatus").lean();
       if (!org) {
         res.status(401).json({ error: "Organisation not found" });
         return;
