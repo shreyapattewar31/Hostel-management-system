@@ -63,6 +63,10 @@ const envSchema = z.object({
   OTP_EXPIRY_SECONDS: z.coerce.number().int().positive(),
   OTP_MAX_ATTEMPTS: z.coerce.number().int().positive(),
   OTP_RESEND_COOLDOWN_SECONDS: z.coerce.number().int().min(0),
+  SMS_PROVIDER: z.enum(["mock", "msg91"]).default("mock"),
+  MSG91_AUTH_KEY: z.string().default(""),
+  MSG91_TEMPLATE_ID: z.string().default(""),
+  MSG91_SENDER_ID: z.string().default(""),
 });
 
 export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
@@ -75,10 +79,31 @@ export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
   }
 
   const data = parsed.data;
+  const isProduction = data.NODE_ENV === "production";
+  const isTest = data.NODE_ENV === "test";
+
+  // Production must not run in mock SMS mode
+  if (isProduction && data.SMS_PROVIDER === "mock") {
+    throw new Error("Invalid environment configuration: SMS_PROVIDER cannot be 'mock' in production");
+  }
+
+  // MSG91 mode requires all required credentials
+  if (data.SMS_PROVIDER === "msg91") {
+    if (!data.MSG91_AUTH_KEY) {
+      throw new Error("Invalid environment configuration: MSG91_AUTH_KEY is required when SMS_PROVIDER is 'msg91'");
+    }
+    if (!data.MSG91_TEMPLATE_ID) {
+      throw new Error("Invalid environment configuration: MSG91_TEMPLATE_ID is required when SMS_PROVIDER is 'msg91'");
+    }
+    if (!data.MSG91_SENDER_ID) {
+      throw new Error("Invalid environment configuration: MSG91_SENDER_ID is required when SMS_PROVIDER is 'msg91'");
+    }
+  }
+
   return {
     nodeEnv: data.NODE_ENV,
-    isProduction: data.NODE_ENV === "production",
-    isTest: data.NODE_ENV === "test",
+    isProduction,
+    isTest,
     port: data.PORT,
     mongodbUri: data.MONGODB_URI,
     jwtSecret:
@@ -96,6 +121,10 @@ export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
     otpExpirySeconds: data.OTP_EXPIRY_SECONDS,
     otpMaxAttempts: data.OTP_MAX_ATTEMPTS,
     otpResendCooldownSeconds: data.OTP_RESEND_COOLDOWN_SECONDS,
+    smsProvider: data.SMS_PROVIDER,
+    msg91AuthKey: data.MSG91_AUTH_KEY,
+    msg91TemplateId: data.MSG91_TEMPLATE_ID,
+    msg91SenderId: data.MSG91_SENDER_ID,
   };
 }
 

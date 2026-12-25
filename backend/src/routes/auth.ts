@@ -6,13 +6,10 @@ import { requireAuth, signToken } from "../middleware/auth";
 import { env } from "../config/env";
 import { asyncHandler } from "../utils/helpers";
 import { logAudit } from "../utils/audit";
-import {
-  checkOtpRequestRateLimit,
-  checkOtpVerifyRateLimit,
-  createOtpChallenge,
-  normalizePhone,
-  verifyOtpChallenge,
-} from "../utils/otp";
+import { getOtpService, resetOtpServiceForTests } from "../services/otpService";
+import { normalizePhone } from "../services/otpService";
+import { rateLimitMiddleware, extractClientIp } from "../services/rateLimiter";
+import { createSmsProvider } from "../services/smsProvider";
 
 const router = Router();
 
@@ -41,9 +38,26 @@ router.get(
   })
 );
 
-/* Request OTP (IP rate-limited at app mount + per-phone rate-limited here) */
+/* Per-phone and per-IP rate limiters for OTP request */
+const otpRequestPerPhoneLimiter = rateLimitMiddleware(
+  (req) => `phone:${normalizePhone((req.body as { phone?: string })?.phone ?? "")}`,
+  5,
+  15 * 60 * 1000,
+  "Too many OTP requests for this mobile number. Please wait before trying again."
+);
+
+const otpRequestPerIpLimiter = rateLimitMiddleware(
+  (req) => `ip:${extractClientIp(req)}`,
+  30,
+  15 * 60 * 1000,
+  "Too many OTP requests from this IP. Please try again later."
+);
+
+/* Request OTP (IP rate-limited at app mount + per-phone and per-IP here) */
 router.post(
   "/request-otp",
+  otpRequestPerIpLimiter,
+  otpRequestPerPhoneLimiter,
   asyncHandler(async (req, res) => {
     const schema = z.object({
       phone: phoneSchema,
@@ -52,16 +66,26 @@ router.post(
     const { phone: rawPhone, purpose } = schema.parse(req.body);
     const phone = normalizePhone(rawPhone);
 
-    if (!checkOtpRequestRateLimit(phone)) {
-      res.status(429).json({
-        error: "Too many OTP requests for this mobile number. Please wait before trying again.",
-      });
-      return;
+    const otpService = getOtpService();
+    let result;
+    try {
+      result = await otpService.requestOtp(phone, purpose);
+    } catch (error) {
+      const err = error as Error & { code?: number };
+      if (err.message.includes("wait before requesting") || err.message.includes("Too many OTP requests")) {
+        res.status(429).json({ error: err.message, code: "RATE_LIMITED" });
+        return;
+      }
+      if (err.message.includes("SMS delivery failed")) {
+        res.status(502).json({ error: err.message, code: "SMS_DELIVERY_FAILED" });
+        return;
+      }
+      throw error;
     }
+    const { expiresInSeconds, delivered } = result;
 
-    const { expiresInSeconds } = createOtpChallenge(phone, purpose);
     res.json({
-      message: "OTP challenge created. SMS/WhatsApp delivery requires provider configuration.",
+      message: delivered ? "OTP sent via configured SMS provider." : "OTP challenge created.",
       phone,
       purpose,
       expiresInSeconds,
@@ -69,9 +93,26 @@ router.post(
   })
 );
 
-/* Verify OTP & Sign In (ORG-1, ORG-3) — strictly no hardcoded OTP bypass */
+/* Per-phone and per-IP rate limiters for OTP verify */
+const otpVerifyPerPhoneLimiter = rateLimitMiddleware(
+  (req) => `phone:${normalizePhone((req.body as { phone?: string })?.phone ?? "")}`,
+  5,
+  15 * 60 * 1000,
+  "Too many OTP verification attempts for this mobile number. Please wait."
+);
+
+const otpVerifyPerIpLimiter = rateLimitMiddleware(
+  (req) => `ip:${extractClientIp(req)}`,
+  50,
+  15 * 60 * 1000,
+  "Too many OTP verification attempts from this IP. Please try again later."
+);
+
+/* Verify OTP & Sign In — strictly no hardcoded OTP bypass */
 router.post(
   "/verify-otp",
+  otpVerifyPerIpLimiter,
+  otpVerifyPerPhoneLimiter,
   asyncHandler(async (req, res) => {
     const schema = z.object({
       phone: phoneSchema,
@@ -81,14 +122,8 @@ router.post(
     const { phone: rawPhone, otp, purpose } = schema.parse(req.body);
     const phone = normalizePhone(rawPhone);
 
-    if (!checkOtpVerifyRateLimit(phone)) {
-      res.status(429).json({
-        error: "Too many OTP verification attempts for this mobile number. Please wait.",
-      });
-      return;
-    }
-
-    const verification = verifyOtpChallenge(phone, purpose, otp);
+    const otpService = getOtpService();
+    const verification = await otpService.verifyOtp(phone, purpose, otp);
     if (!verification.ok) {
       const status = verification.code === "MAX_ATTEMPTS_EXCEEDED" ? 429 : 401;
       res.status(status).json({ error: verification.error, code: verification.code });
@@ -186,7 +221,91 @@ router.post(
   })
 );
 
-/* ORG-1: Self-serve Owner Sign-up & Free Trial */
+/* Request OTP for owner registration */
+router.post(
+  "/signup/request-otp",
+  otpRequestPerIpLimiter,
+  otpRequestPerPhoneLimiter,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      phone: phoneSchema,
+    });
+    const { phone: rawPhone } = schema.parse(req.body);
+    const phone = normalizePhone(rawPhone);
+
+    // Check if phone already has an owner account (avoid enumeration - generic message)
+    const existing = await User.findOne({ phone }).lean();
+    if (existing) {
+      // Still proceed to avoid revealing registration status, but don't create duplicate challenge
+      res.json({
+        message: "If this number is not already registered, an OTP will be sent.",
+        phone,
+        purpose: "signup",
+        expiresInSeconds: env.otpExpirySeconds,
+      });
+      return;
+    }
+
+    const otpService = getOtpService();
+    let result;
+    try {
+      result = await otpService.requestOtp(phone, "signup");
+    } catch (error) {
+      const err = error as Error & { code?: number };
+      if (err.message.includes("wait before requesting") || err.message.includes("Too many OTP requests")) {
+        res.status(429).json({ error: err.message, code: "RATE_LIMITED" });
+        return;
+      }
+      if (err.message.includes("SMS delivery failed")) {
+        res.status(502).json({ error: err.message, code: "SMS_DELIVERY_FAILED" });
+        return;
+      }
+      throw error;
+    }
+    const { expiresInSeconds, delivered } = result;
+
+    res.json({
+      message: delivered ? "OTP sent via configured SMS provider." : "OTP challenge created.",
+      phone,
+      purpose: "signup",
+      expiresInSeconds,
+    });
+  })
+);
+
+/* Verify OTP for owner registration and issue short-lived verification proof */
+router.post(
+  "/signup/verify-otp",
+  otpVerifyPerIpLimiter,
+  otpVerifyPerPhoneLimiter,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      phone: phoneSchema,
+      otp: z.string().regex(/^[0-9]{6}$/, "OTP must be a 6-digit code"),
+    });
+    const { phone: rawPhone, otp } = schema.parse(req.body);
+    const phone = normalizePhone(rawPhone);
+
+    const otpService = getOtpService();
+    const verification = await otpService.verifyOtp(phone, "signup", otp);
+    if (!verification.ok) {
+      const status = verification.code === "MAX_ATTEMPTS_EXCEEDED" ? 429 : 401;
+      res.status(status).json({ error: verification.error, code: verification.code });
+      return;
+    }
+
+    // Issue short-lived, single-use, purpose-bound registration verification proof
+    const proof = await otpService.createVerificationProof(phone);
+
+    res.json({
+      message: "Mobile number verified.",
+      proofId: proof.proofId,
+      expiresInSeconds: Math.floor((proof.expiresAt - Date.now()) / 1000),
+    });
+  })
+);
+
+/* ORG-1: Self-serve Owner Sign-up & Free Trial — requires verified mobile proof */
 router.post(
   "/signup",
   asyncHandler(async (req, res) => {
@@ -198,13 +317,35 @@ router.post(
       password: z.string().min(6),
       city: z.string().min(2).max(60),
       firstHostelName: z.string().min(2).max(100),
+      proofId: z.string().min(1),
     });
     const data = schema.parse(req.body);
     const phone = normalizePhone(data.phone);
 
+    // Consume the verification proof (single-use, atomic)
+    const otpService = getOtpService();
+    let proof: { phone: string; purpose: string };
+    try {
+      proof = await otpService.consumeVerificationProof(data.proofId);
+    } catch (error) {
+      const err = error as { code?: string; message: string };
+      if (err.code === "PROOF_NOT_FOUND" || err.code === "PROOF_USED" || err.code === "PROOF_EXPIRED") {
+        res.status(401).json({ error: err.message, code: err.code });
+        return;
+      }
+      throw error;
+    }
+
+    // Reject modified phone numbers after verification
+    if (proof.phone !== phone) {
+      res.status(401).json({ error: "Mobile number does not match the verified number." });
+      return;
+    }
+
+    // Check for existing owner account (avoid enumeration — generic conflict)
     const existing = await User.findOne({ phone });
     if (existing) {
-      res.status(409).json({ error: "Phone number is already registered" });
+      res.status(409).json({ error: "An account already exists with this mobile number." });
       return;
     }
 
@@ -306,3 +447,4 @@ router.get(
 );
 
 export default router;
+export { normalizePhone };

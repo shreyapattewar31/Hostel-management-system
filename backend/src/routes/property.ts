@@ -192,6 +192,50 @@ router.patch(
   })
 );
 
+/* Deactivate (soft delete) a hostel — Owner only */
+router.delete(
+  "/hostels/:id",
+  requireRoles("owner"),
+  asyncHandler(async (req, res) => {
+    const hostelIdParam = String(req.params.id);
+    if (!Types.ObjectId.isValid(hostelIdParam)) {
+      res.status(400).json({ error: "Invalid hostel id" });
+      return;
+    }
+
+    const filter = getOrgFilter(req);
+    const hostel = await Hostel.findOne({ _id: hostelIdParam, orgId: filter.orgId, deleted: false });
+    if (!hostel) {
+      res.status(404).json({ error: "Hostel not found" });
+      return;
+    }
+
+    // Prevent deactivation if hostel has occupied beds
+    const occupiedBeds = await Bed.countDocuments({ hostelId: hostel._id, status: "occupied" });
+    if (occupiedBeds > 0) {
+      res.status(409).json({
+        error: "Cannot deactivate hostel with occupied beds. Move out residents first.",
+      });
+      return;
+    }
+
+    hostel.deleted = true;
+    await hostel.save();
+
+    await logAudit({
+      orgId: filter.orgId as Types.ObjectId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "HOSTEL_DEACTIVATED",
+      entity: "hostel",
+      entityId: hostel._id.toString(),
+      after: { deleted: true },
+    });
+
+    res.json({ message: "Hostel deactivated.", hostel });
+  })
+);
+
 /* ORG-2: Staff list & invite */
 router.get(
   "/staff",

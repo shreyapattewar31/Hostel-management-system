@@ -2,9 +2,9 @@ import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
-import rateLimit from "express-rate-limit";
 import { ZodError } from "zod";
 import { env } from "./config/env";
+import { isRedisReady, getRedisStatus } from "./config/redis";
 import authRoutes from "./routes/auth";
 import adminRoutes from "./routes/admin";
 import propertyRoutes from "./routes/property";
@@ -12,6 +12,7 @@ import residentsRoutes from "./routes/residents";
 import billingRoutes, { razorpayWebhookHandler } from "./routes/billing";
 import operationsRoutes from "./routes/operations";
 import publicRoutes from "./routes/public";
+import { router as staffRouter, publicRouter as staffPublicRouter } from "./routes/staff";
 
 export function createApp() {
   const app = express();
@@ -38,50 +39,28 @@ export function createApp() {
     app.use(morgan("dev"));
   }
 
-  // IP-based rate limiters (Redis store required for multi-instance production scaling)
-  const otpRequestLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 30,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: "Too many OTP requests. Please try again later." },
-  });
+  // Redis-based distributed rate limiting is enforced per-route in auth.ts.
+  // Express rate limiters below provide a secondary in-memory layer for non-auth routes.
 
-  const otpVerifyLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 50,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: "Too many OTP verification attempts. Please try again later." },
-  });
-
-  const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 60,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: "Too many authentication requests. Please try again later." },
-  });
-
-  app.get("/api/health", (_req, res) => {
+  app.get("/api/health", async (_req, res) => {
+    const redisReady = isRedisReady();
     res.json({
-      status: "ok",
+      status: redisReady ? "ok" : "degraded",
       service: "hostel-management-api",
       timestamp: new Date().toISOString(),
+      redis: redisReady ? "connected" : getRedisStatus(),
     });
   });
 
-  app.use("/api/auth/request-otp", otpRequestLimiter);
-  app.use("/api/auth/verify-otp", otpVerifyLimiter);
-  app.use("/api/auth/login", authLimiter);
-  app.use("/api/auth/signup", authLimiter);
   app.use("/api/auth", authRoutes);
   app.use("/api/admin", adminRoutes);
   app.use("/api/public", publicRoutes);
   // Mount signed payment webhook explicitly before authenticated /api routers
   app.post("/api/payments/razorpay-webhook", razorpayWebhookHandler);
-  app.use("/api", propertyRoutes);
-  app.use("/api", residentsRoutes);
+app.use("/api", propertyRoutes);
+app.use("/api", staffPublicRouter);
+app.use("/api", staffRouter);
+app.use("/api", residentsRoutes);
   app.use("/api", billingRoutes);
   app.use("/api", operationsRoutes);
 

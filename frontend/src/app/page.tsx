@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Building2, KeyRound, ShieldCheck, Smartphone } from "lucide-react";
+import { Building2, KeyRound, ShieldCheck, Smartphone, Loader2, RefreshCw } from "lucide-react";
 import { apiFetch, AuthUser, clearSession, loadSession, OrganisationInfo, saveSession } from "@/lib/api";
 import { AppShell } from "@/components/AppShell";
 
@@ -17,15 +17,19 @@ const DEMO_ROLES = [
   { label: "Super Admin", sub: "Platform Console (Orgs & Plans)", phone: "9999999999", color: "border-rose-200 hover:bg-rose-50" },
 ];
 
+type Mode = "otp" | "verify" | "signup";
+
 export default function HomePage() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [org, setOrg] = useState<OrganisationInfo | null>(null);
   const [ready, setReady] = useState(false);
 
-  const [mode, setMode] = useState<"otp" | "signup">("otp");
+  const [mode, setMode] = useState<Mode>("otp");
   const [phone, setPhone] = useState("");
   const [otp, setOtp] = useState("");
   const [otpSentMsg, setOtpSentMsg] = useState("");
+  const [resendSeconds, setResendSeconds] = useState(0);
+  const [resendTimer, setResendTimer] = useState<ReturnType<typeof setInterval> | null>(null);
   const [signup, setSignup] = useState({
     orgName: "",
     ownerName: "",
@@ -34,6 +38,7 @@ export default function HomePage() {
     password: "",
     firstHostelName: "",
   });
+  const [proofId, setProofId] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -46,16 +51,40 @@ export default function HomePage() {
     setReady(true);
   }, []);
 
-  const requestOtp = async (targetPhone: string) => {
+  useEffect(() => {
+    return () => {
+      if (resendTimer) clearInterval(resendTimer);
+    };
+  }, [resendTimer]);
+
+  const startResendCountdown = (seconds: number) => {
+    setResendSeconds(seconds);
+    if (resendTimer) clearInterval(resendTimer);
+    const timer = setInterval(() => {
+      setResendSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+      if (resendSeconds <= 1) {
+        clearInterval(timer);
+        setResendTimer(null);
+      }
+    }, 1000);
+    setResendTimer(timer);
+  };
+
+  const requestOtp = async (targetPhone: string, purpose: "login" | "signup" = "login") => {
     setError("");
     setOtpSentMsg("");
     setBusy(true);
     try {
-      const data = await apiFetch<{ message: string }>("/auth/request-otp", {
+      const path = purpose === "signup" ? "/auth/signup/request-otp" : "/auth/request-otp";
+      const data = await apiFetch<{ message: string; expiresInSeconds: number }>(path, {
         method: "POST",
-        body: JSON.stringify({ phone: targetPhone, purpose: "login" }),
+        body: JSON.stringify({ phone: targetPhone, purpose }),
       });
       setOtpSentMsg(data.message);
+      if (purpose === "signup") {
+        setMode("verify");
+        startResendCountdown(data.expiresInSeconds);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not request OTP");
     } finally {
@@ -84,6 +113,28 @@ export default function HomePage() {
     }
   };
 
+  const verifyOtpForSignup = async (targetPhone: string, targetOtp: string) => {
+    setError("");
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ message: string; proofId: string; expiresInSeconds: number }>(
+        "/auth/signup/verify-otp",
+        {
+          method: "POST",
+          body: JSON.stringify({ phone: targetPhone, otp: targetOtp }),
+        }
+      );
+      setProofId(data.proofId);
+      setMode("signup");
+      setSignup((prev) => ({ ...prev, phone: targetPhone }));
+      setOtpSentMsg(data.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "OTP verification failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
@@ -93,7 +144,7 @@ export default function HomePage() {
         "/auth/signup",
         {
           method: "POST",
-          body: JSON.stringify(signup),
+          body: JSON.stringify({ ...signup, proofId }),
         }
       );
       saveSession(data.token, data.user, data.organisation);
@@ -156,14 +207,18 @@ export default function HomePage() {
               Sign In (Mobile OTP)
             </button>
             <button
-              onClick={() => setMode("signup")}
-              className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "signup" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
+              onClick={() => setMode("otp")}
+              className={`flex-1 py-2 text-xs font-semibold rounded-md transition ${mode === "otp" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}
             >
               Start 14-Day Free Trial
             </button>
           </div>
 
           {error && <div className="p-3 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-xs">{error}</div>}
+
+          {otpSentMsg && (
+            <p className="text-[11px] text-emerald-700 mt-1">{otpSentMsg}</p>
+          )}
 
           {mode === "otp" ? (
             <>
@@ -176,14 +231,30 @@ export default function HomePage() {
               >
                 <div>
                   <label className="text-xs font-medium text-slate-700">Mobile Number</label>
-                  <input required className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={phone} onChange={(e) => setPhone(e.target.value)} />
+                  <input
+                    required
+                    className="w-full mt-1 px-3 py-2 border rounded-lg text-sm"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                  />
                 </div>
                 <div>
                   <label className="text-xs font-medium text-slate-700">OTP</label>
                   <div className="flex gap-2 mt-1">
-                    <input required placeholder="6-digit OTP" className="flex-1 px-3 py-2 border rounded-lg text-sm font-mono tracking-widest" value={otp} onChange={(e) => setOtp(e.target.value)} />
-                    <button type="button" disabled={busy || !phone} onClick={() => requestOtp(phone)} className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap">
-                      Send OTP
+                    <input
+                      required
+                      placeholder="6-digit OTP"
+                      className="flex-1 px-3 py-2 border rounded-lg text-sm font-mono tracking-widest"
+                      value={otp}
+                      onChange={(e) => setOtp(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !phone || resendSeconds > 0}
+                      onClick={() => requestOtp(phone, "login")}
+                      className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap"
+                    >
+                      {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Send OTP"}
                     </button>
                   </div>
                   {otpSentMsg && <p className="text-[11px] text-emerald-700 mt-1">{otpSentMsg}</p>}
@@ -215,18 +286,89 @@ export default function HomePage() {
                 </div>
               )}
             </>
+          ) : mode === "verify" ? (
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs font-medium text-slate-700">Verify Mobile Number</label>
+                <p className="text-xs text-slate-500">{phone}</p>
+              </div>
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-slate-700">Enter 6-digit OTP</label>
+                <input
+                  required
+                  maxLength="6"
+                  className="w-full px-3 py-2 border rounded-lg text-sm font-mono tracking-widest"
+                  value={otp}
+                  onChange={(e) => setOtp(e.target.value)}
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  disabled={busy || !otp}
+                  onClick={() => verifyOtpForSignup(phone, otp)}
+                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold"
+                >
+                  {busy ? "Verifying..." : "Verify OTP"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || resendSeconds > 0}
+                  onClick={() => requestOtp(phone, "signup")}
+                  className="px-3 py-2.5 border border-indigo-200 text-indigo-700 rounded-lg text-sm font-semibold hover:bg-indigo-50 whitespace-nowrap"
+                >
+                  {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend OTP"}
+                </button>
+              </div>
+            </div>
           ) : (
             <form onSubmit={handleSignup} className="space-y-3">
               <div className="grid grid-cols-2 gap-2">
-                <input required placeholder="Organisation Name" className="px-3 py-2 border rounded-lg text-sm" value={signup.orgName} onChange={(e) => setSignup({ ...signup, orgName: e.target.value })} />
-                <input required placeholder="Owner Full Name" className="px-3 py-2 border rounded-lg text-sm" value={signup.ownerName} onChange={(e) => setSignup({ ...signup, ownerName: e.target.value })} />
+                <input
+                  required
+                  placeholder="Organisation Name"
+                  className="px-3 py-2 border rounded-lg text-sm"
+                  value={signup.orgName}
+                  onChange={(e) => setSignup({ ...signup, orgName: e.target.value })}
+                />
+                <input
+                  required
+                  placeholder="Owner Full Name"
+                  className="px-3 py-2 border rounded-lg text-sm"
+                  value={signup.ownerName}
+                  onChange={(e) => setSignup({ ...signup, ownerName: e.target.value })}
+                />
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <input required placeholder="Mobile Number" className="px-3 py-2 border rounded-lg text-sm" value={signup.phone} onChange={(e) => setSignup({ ...signup, phone: e.target.value })} />
-                <input required placeholder="City" className="px-3 py-2 border rounded-lg text-sm" value={signup.city} onChange={(e) => setSignup({ ...signup, city: e.target.value })} />
+                <input
+                  required
+                  placeholder="Mobile Number"
+                  className="px-3 py-2 border rounded-lg text-sm"
+                  value={signup.phone}
+                  onChange={(e) => setSignup({ ...signup, phone: e.target.value })}
+                />
+                <input
+                  required
+                  placeholder="City"
+                  className="px-3 py-2 border rounded-lg text-sm"
+                  value={signup.city}
+                  onChange={(e) => setSignup({ ...signup, city: e.target.value })}
+                />
               </div>
-              <input required placeholder="First Hostel Name" className="w-full px-3 py-2 border rounded-lg text-sm" value={signup.firstHostelName} onChange={(e) => setSignup({ ...signup, firstHostelName: e.target.value })} />
-              <input required type="password" placeholder="Password (min 6 chars)" className="w-full px-3 py-2 border rounded-lg text-sm" value={signup.password} onChange={(e) => setSignup({ ...signup, password: e.target.value })} />
+              <input
+                required
+                placeholder="First Hostel Name"
+                className="w-full px-3 py-2 border rounded-lg text-sm"
+                value={signup.firstHostelName}
+                onChange={(e) => setSignup({ ...signup, firstHostelName: e.target.value })}
+              />
+              <input
+                required
+                type="password"
+                placeholder="Password (min 6 chars)"
+                className="w-full px-3 py-2 border rounded-lg text-sm"
+                value={signup.password}
+                onChange={(e) => setSignup({ ...signup, password: e.target.value })}
+              />
               <button disabled={busy} type="submit" className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold">
                 {busy ? "Creating Organisation..." : "Create Org & Start 14-Day Trial"}
               </button>

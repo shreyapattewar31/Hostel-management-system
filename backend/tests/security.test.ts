@@ -11,19 +11,21 @@ process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/hostel_saas_phase1a_test";
 process.env.JWT_SECRET = "isolated-phase1a-test-jwt-secret";
 process.env.RAZORPAY_WEBHOOK_SECRET = "isolated-phase1a-webhook-secret";
 
+import Redis from "ioredis";
 import { createApp } from "../src/app";
 import { Plan, Organisation, Hostel, User, Resident, Room, Bed, Invoice, PaymentOrder } from "../src/models";
 import { signToken } from "../src/middleware/auth";
 import {
-  createOtpChallenge,
+  getOtpService,
   resetOtpStateForTests,
-  setTestOtpDeliveryAdapter,
-  verifyOtpChallenge,
-} from "../src/utils/otp";
+} from "../src/services/otpService";
+import { captureSmsDeliveryForTests } from "../src/services/smsProvider";
+import { connectRedis, disconnectRedis } from "../src/config/redis";
 import { generateResidentQrCode } from "../src/utils/helpers";
 
 let server: http.Server;
 let baseUrl = "";
+let redisSecClient: Redis | null = null;
 let capturedOtp = "";
 
 let orgAId = "";
@@ -62,7 +64,7 @@ describe("Phase 1A Security & Multi-Tenant Integration Suite", () => {
     await mongoose.connect(process.env.MONGODB_URI!);
     await mongoose.connection.dropDatabase();
 
-    setTestOtpDeliveryAdapter((_phone, _purpose, otp) => {
+    captureSmsDeliveryForTests((_phone, _purpose, otp) => {
       capturedOtp = otp;
     });
 
@@ -210,13 +212,16 @@ describe("Phase 1A Security & Multi-Tenant Integration Suite", () => {
     residentA1Token = signToken({ userId: residentUser._id.toString(), orgId: orgAId, role: "resident", name: "Resident One", phone: residentUser.phone, hostelIds: [hostelA1Id], residentId: residentA1Id });
 
     const app = createApp();
+    await connectRedis();
+    redisSecClient = new Redis(process.env.REDIS_URL!);
     server = app.listen(0);
     const addr = server.address() as { port: number };
     baseUrl = `http://127.0.0.1:${addr.port}`;
   });
 
   after(async () => {
-    setTestOtpDeliveryAdapter(null);
+    if (redisSecClient) await redisSecClient.quit();
+    await disconnectRedis();
     if (server) server.close();
     await mongoose.connection.dropDatabase();
     await mongoose.disconnect();
@@ -252,11 +257,30 @@ describe("Phase 1A Security & Multi-Tenant Integration Suite", () => {
     assert.equal(verRes.data.code, "INVALID_OTP");
   });
 
-  it("2b. rejects expired OTP challenge", () => {
-    createOtpChallenge("9100000001", "login", -1000);
-    const res = verifyOtpChallenge("9100000001", "login", capturedOtp);
-    assert.equal(res.ok, false);
-    assert.equal(res.code, "CHALLENGE_EXPIRED");
+  it("2b. rejects expired OTP challenge", async () => {
+    const phone = "9100000001";
+    const key = `hms:otp:challenge:login:${phone}`;
+    // Set TTL long enough that key still exists, but expiresAt is in the past
+    await redisSecClient!.set(
+      key,
+      JSON.stringify({
+        hashHex: "fake",
+        phone,
+        purpose: "login",
+        expiresAt: Date.now() - 1000,
+        attempts: 0,
+        maxAttempts: 5,
+        used: false,
+      }),
+      "EX",
+      300
+    );
+    const res = await api("/api/auth/verify-otp", {
+      method: "POST",
+      body: { phone, otp: "000000", purpose: "login" },
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.data.code, "CHALLENGE_EXPIRED");
   });
 
   it("4. prevents OTP reuse after successful verification", async () => {

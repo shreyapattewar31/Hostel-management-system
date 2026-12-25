@@ -469,3 +469,43 @@ allotmentSchema.index(
 );
 
 export const Allotment = mongoose.model<IAllotment>("Allotment", allotmentSchema);
+
+/* 10. Staff Invitations (single-use, expiring tokens) */
+export interface IStaffInvitation {
+  _id: Types.ObjectId;
+  orgId: Types.ObjectId;
+  hostelIds: Types.ObjectId[];
+  email: string;
+  phone: string;
+  name: string;
+  role: Role;
+  token: string; // single-use, unguessable
+  accepted: boolean;
+  usedAt?: Date;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
+const staffInvitationSchema = new Schema<IStaffInvitation>(
+  {
+    orgId: { type: Schema.Types.ObjectId, ref: "Organisation", required: true, index: true },
+    hostelIds: [{ type: Schema.Types.ObjectId, ref: "Hostel", required: true }],
+    email: { type: String, required: true, trim: true, lowercase: true },
+    phone: { type: String, required: true, trim: true },
+    name: { type: String, required: true, trim: true },
+    role: {
+      type: String,
+      enum: ["warden", "accountant", "guard"],
+      required: true,
+    },
+    token: { type: String, required: true, unique: true, index: true },
+    accepted: { type: Boolean, default: false },
+    usedAt: { type: Date },
+    expiresAt: { type: Date, required: true, expires: 0 },
+  },
+  { timestamps: true }
+);
+
+staffInvitationSchema.index({ orgId: 1, email: 1 }, { unique: true, partialFilterExpression: { accepted: { $eq: false } } });
+
+export const StaffInvitation = mongoose.model<IStaffInvitation>("StaffInvitation", staffInvitationSchema);
