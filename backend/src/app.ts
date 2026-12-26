@@ -13,6 +13,7 @@ import billingRoutes, { razorpayWebhookHandler } from "./routes/billing";
 import operationsRoutes from "./routes/operations";
 import publicRoutes from "./routes/public";
 import { router as staffRouter, publicRouter as staffPublicRouter } from "./routes/staff";
+import { router as superAdminRouter, publicRouter as superAdminPublicRouter } from "./routes/super_admin_auth";
 
 export function createApp() {
   const app = express();
@@ -53,7 +54,9 @@ export function createApp() {
   });
 
   app.use("/api/auth", authRoutes);
+  app.use("/api/auth", superAdminPublicRouter);
   app.use("/api/admin", adminRoutes);
+  app.use("/api/admin", superAdminRouter);
   app.use("/api/public", publicRoutes);
   // Mount signed payment webhook and public staff invite acceptance BEFORE authenticated /api routers
   app.post("/api/payments/razorpay-webhook", razorpayWebhookHandler);

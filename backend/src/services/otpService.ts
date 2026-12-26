@@ -58,6 +58,15 @@ function generateOtp(): string {
   return crypto.randomInt(100000, 1000000).toString();
 }
 
+function getOtpForMocking(): string {
+  // Use fixed OTP only in development mode (not test mode) with mock SMS provider
+  if (env.nodeEnv === "development" && env.smsProvider === "mock" && env.mockOtpCode) {
+    return env.mockOtpCode;
+  }
+  // Fall back to random OTP
+  return generateOtp();
+}
+
 function generateProofId(): string {
   return crypto.randomBytes(16).toString("hex");
 }
@@ -123,7 +132,7 @@ export class OtpService {
     }
 
     // Generate OTP and HMAC
-    const otp = generateOtp();
+    const otp = getOtpForMocking();
     const hashHex = hashOtp(otp, phone, purpose);
     const expiresAt = now + this.ttlMs;
     const challengePayload = JSON.stringify({

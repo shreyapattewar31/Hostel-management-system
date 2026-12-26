@@ -290,6 +290,11 @@ export default function HomePage() {
             </form>
           ) : mode === "otp" ? (
             <>
+              {process.env.NODE_ENV === "development" && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-700 text-xs rounded-lg font-medium">
+                  Development mode: Use OTP <span className="font-mono font-bold">123456</span>
+                </div>
+              )}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -322,7 +327,7 @@ export default function HomePage() {
                       onClick={() => requestOtp(phone, "login")}
                       className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap"
                     >
-                      {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Send OTP"}
+                      {resendSeconds > 0 ? `Wait ${resendSeconds}s` : "Send OTP"}
                     </button>
                   </div>
                 </div>
@@ -355,6 +360,11 @@ export default function HomePage() {
             </>
           ) : mode === "verify" ? (
             <div className="space-y-3">
+              {process.env.NODE_ENV === "development" && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-700 text-xs rounded-lg font-medium">
+                  Development mode: Use OTP <span className="font-mono font-bold">123456</span>
+                </div>
+              )}
               <div>
                 <label className="text-xs font-medium text-slate-700">Mobile Number to Verify</label>
                 <div className="flex gap-2 mt-1">
@@ -371,7 +381,7 @@ export default function HomePage() {
                     onClick={() => requestOtp(phone, "signup")}
                     className="px-3 py-2 border border-indigo-200 text-indigo-700 rounded-lg text-xs font-semibold hover:bg-indigo-50 whitespace-nowrap"
                   >
-                    {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Send OTP"}
+                    {resendSeconds > 0 ? `Wait ${resendSeconds}s` : "Send OTP"}
                   </button>
                 </div>
               </div>
@@ -385,23 +395,13 @@ export default function HomePage() {
                   onChange={(e) => setOtp(e.target.value)}
                 />
               </div>
-              <div className="flex gap-2">
-                <button
-                  disabled={busy || !otp}
-                  onClick={() => verifyOtpForSignup(phone, otp)}
-                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold"
-                >
-                  {busy ? "Verifying..." : "Verify OTP"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || resendSeconds > 0}
-                  onClick={() => requestOtp(phone, "signup")}
-                  className="px-3 py-2.5 border border-indigo-200 text-indigo-700 rounded-lg text-sm font-semibold hover:bg-indigo-50 whitespace-nowrap"
-                >
-                  {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : "Resend OTP"}
-                </button>
-              </div>
+              <button
+                disabled={busy || !otp}
+                onClick={() => verifyOtpForSignup(phone, otp)}
+                className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-semibold"
+              >
+                {busy ? "Verifying..." : "Verify OTP"}
+              </button>
             </div>
           ) : (
             <form onSubmit={handleSignup} className="space-y-3">

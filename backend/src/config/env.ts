@@ -67,6 +67,7 @@ const envSchema = z.object({
   MSG91_AUTH_KEY: z.string().default(""),
   MSG91_TEMPLATE_ID: z.string().default(""),
   MSG91_SENDER_ID: z.string().default(""),
+  MOCK_OTP_CODE: z.string().regex(/^[0-9]{6}$/, "MOCK_OTP_CODE must be exactly 6 digits").optional(),
 });
 
 export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
@@ -125,6 +126,7 @@ export function parseEnv(input: NodeJS.ProcessEnv = process.env) {
     msg91AuthKey: data.MSG91_AUTH_KEY,
     msg91TemplateId: data.MSG91_TEMPLATE_ID,
     msg91SenderId: data.MSG91_SENDER_ID,
+    mockOtpCode: data.MOCK_OTP_CODE,
   };
 }
 

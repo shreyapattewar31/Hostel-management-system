@@ -13,6 +13,7 @@ export interface AuthContext {
   hostelIds: string[];
   residentId?: string;
   tokenVersion?: number;
+  twoFactorVerified?: boolean;
 }
 
 declare global {

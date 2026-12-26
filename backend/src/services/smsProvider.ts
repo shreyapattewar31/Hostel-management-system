@@ -53,7 +53,12 @@ export class MockSmsProvider implements SmsProvider {
       mockDeliveryListener(phone, otp, purpose);
     }
 
-    console.log(`[sms:mock] simulated delivery to ${phone} purpose=${purpose} messageId=${messageId}`);
+    // Log OTP for local development (not test mode)
+    if (env.nodeEnv === "development" && env.smsProvider === "mock" && env.mockOtpCode) {
+      console.log(`[sms:mock] Development mode: OTP is ${otp} for ${phone} (purpose=${purpose}) messageId=${messageId}`);
+    } else {
+      console.log(`[sms:mock] simulated delivery to ${phone} purpose=${purpose} messageId=${messageId}`);
+    }
     return { messageId };
   }
 }

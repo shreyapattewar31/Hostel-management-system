@@ -25,22 +25,30 @@ interface PlanRow {
   features: string[];
 }
 
+interface OverviewData {
+  platform: {
+    organisations: { total: number; active: number; trial: number; suspended: number; expired: number };
+    infrastructure: { hostels: number; beds: number; residents: number };
+    billing: { monthlyRevenueInvoiced: number; currency: string };
+  };
+}
+
 export function SuperAdminView() {
   const [orgs, setOrgs] = useState<OrgRow[]>([]);
   const [plans, setPlans] = useState<PlanRow[]>([]);
-  const [overview, setOverview] = useState<Record<string, number>>({});
+  const [overview, setOverview] = useState<OverviewData["platform"] | null>(null);
   const [msg, setMsg] = useState("");
 
   const load = () => {
     Promise.all([
       apiFetch<{ organisations: OrgRow[] }>("/admin/organisations"),
       apiFetch<{ plans: PlanRow[] }>("/admin/plans"),
-      apiFetch<Record<string, number>>("/admin/overview"),
+      apiFetch<OverviewData>("/admin/overview"),
     ])
       .then(([o, p, ov]) => {
         setOrgs(o.organisations || []);
         setPlans(p.plans || []);
-        setOverview(ov || {});
+        setOverview(ov?.platform || null);
       })
       .catch(console.error);
   };
@@ -70,10 +78,10 @@ export function SuperAdminView() {
     <div className="space-y-6">
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {[
-          { label: "Total Organisations", value: overview.totalOrgs ?? 0 },
-          { label: "Active / Trial", value: overview.activeOrgs ?? 0 },
-          { label: "Total Hostels", value: overview.totalHostels ?? 0 },
-          { label: "Total Beds Tracked", value: overview.totalBeds ?? 0 },
+          { label: "Total Organisations", value: overview?.organisations.total ?? 0 },
+          { label: "Active / Trial", value: (overview?.organisations.active ?? 0) + (overview?.organisations.trial ?? 0) },
+          { label: "Total Hostels", value: overview?.infrastructure.hostels ?? 0 },
+          { label: "Total Beds Tracked", value: overview?.infrastructure.beds ?? 0 },
         ].map((k) => (
           <div key={k.label} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
             <div className="text-xs font-semibold text-slate-500 uppercase">{k.label}</div>
