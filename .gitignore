@@ -9,6 +9,9 @@ node_modules/
 !.env.example
 *.docx
 *.pdf
+*.txt
+*.md
+!README.md
 
 # Build outputs
 dist/
