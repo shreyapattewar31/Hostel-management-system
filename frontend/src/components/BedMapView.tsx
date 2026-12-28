@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ArrowRightLeft, Plus, Wrench, X } from "lucide-react";
+import { ArrowRightLeft, Edit2, Plus, Wrench, X } from "lucide-react";
 import { apiFetch, BED_STATUS_META, formatDate, formatINR } from "@/lib/api";
 
 interface BedItem {
@@ -30,15 +30,23 @@ interface FloorItem {
   rooms: RoomItem[];
 }
 
-export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: boolean }) {
+export function BedMapView({ hostelId, canEdit, isOwner = true }: { hostelId: string; canEdit: boolean; isOwner?: boolean }) {
   const [floors, setFloors] = useState<FloorItem[]>([]);
   const [stats, setStats] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [showAddRoom, setShowAddRoom] = useState(false);
+  const [showEditRoom, setShowEditRoom] = useState(false);
+  const [editingRoom, setEditingRoom] = useState<RoomItem | null>(null);
   const [transferSource, setTransferSource] = useState<BedItem | null>(null);
   const [targetBedId, setTargetBedId] = useState("");
   const [message, setMessage] = useState("");
   const [roomForm, setRoomForm] = useState({ floor: "1", number: "", sharing: "2", baseRentRupees: "8500", hasAc: false });
+  const [editRoomForm, setEditRoomForm] = useState({ floor: "1", number: "", sharing: "2", baseRentRupees: "8500", hasAc: false, amenities: "" });
+
+  // Trigger refresh of sidebar bed count via custom event
+  const notifyBedCountChanged = () => {
+    window.dispatchEvent(new Event("hms:beds-changed"));
+  };
 
   const loadMap = () => {
     setLoading(true);
@@ -53,6 +61,7 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
   };
 
   useEffect(() => {
+    setMessage("");
     loadMap();
   }, [hostelId]);
 
@@ -81,9 +90,51 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
       setShowAddRoom(false);
       setRoomForm({ floor: "1", number: "", sharing: "2", baseRentRupees: "8500", hasAc: false });
       setMessage("Room and beds created!");
+      notifyBedCountChanged();
       loadMap();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Failed to create room");
+    }
+  };
+
+  const handleEditRoom = (room: RoomItem) => {
+    setEditingRoom(room);
+    setEditRoomForm({
+      floor: String(room.floor),
+      number: room.number,
+      sharing: String(room.sharing),
+      baseRentRupees: String(room.baseRentPaise / 100),
+      hasAc: room.hasAc,
+      amenities: room.amenities.join(", "),
+    });
+    setShowEditRoom(true);
+  };
+
+  const handleUpdateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRoom) return;
+    try {
+      const payload: Record<string, unknown> = {
+        floor: Number(editRoomForm.floor),
+        number: editRoomForm.number,
+        sharing: Number(editRoomForm.sharing),
+        hasAc: editRoomForm.hasAc,
+        amenities: editRoomForm.amenities.split(",").map((a) => a.trim()).filter(Boolean),
+      };
+      if (isOwner) {
+        payload.baseRentRupees = Number(editRoomForm.baseRentRupees);
+      }
+      await apiFetch(`/rooms/${editingRoom._id}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setShowEditRoom(false);
+      setEditingRoom(null);
+      setMessage("Room updated successfully!");
+      notifyBedCountChanged();
+      loadMap();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Failed to update room");
     }
   };
 
@@ -115,6 +166,7 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
       setTransferSource(null);
       setTargetBedId("");
       setMessage("Resident transferred successfully! Allotment history preserved.");
+      notifyBedCountChanged();
       loadMap();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Transfer failed");
@@ -134,7 +186,7 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
           ))}
         </div>
 
-        {canEdit && (
+        {canEdit && isOwner && (
           <button
             onClick={() => setShowAddRoom(true)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
@@ -176,6 +228,15 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
                         {room.amenities.slice(0, 2).map((a) => (
                           <span key={a} className="px-1.5 py-0.5 text-[10px] rounded bg-slate-100 text-slate-600">{a}</span>
                         ))}
+                        {canEdit && (
+                          <button
+                            onClick={() => handleEditRoom(room)}
+                            className="ml-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700"
+                            title="Edit room"
+                          >
+                            <Edit2 className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -298,6 +359,62 @@ export function BedMapView({ hostelId, canEdit }: { hostelId: string; canEdit: b
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setTransferSource(null)} className="px-4 py-2 text-sm border rounded-lg">Cancel</button>
                 <button type="submit" className="px-4 py-2 text-sm bg-indigo-600 text-white rounded-lg font-medium">Confirm Transfer</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Room Modal (BED-3) */}
+      {showEditRoom && editingRoom && (
+        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-md w-full p-6 shadow-xl">
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="font-bold text-slate-900">Edit Room {editingRoom.number} (BED-3)</h3>
+              <button onClick={() => setShowEditRoom(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <form onSubmit={handleUpdateRoom} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-700">Floor</label>
+                  <input type="number" required className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={editRoomForm.floor} onChange={(e) => setEditRoomForm({ ...editRoomForm, floor: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-700">Room Number</label>
+                  <input required placeholder="e.g. 302" className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={editRoomForm.number} onChange={(e) => setEditRoomForm({ ...editRoomForm, number: e.target.value })} />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-700">Sharing (Beds)</label>
+                  <input type="number" min={1} max={12} required className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={editRoomForm.sharing} onChange={(e) => setEditRoomForm({ ...editRoomForm, sharing: e.target.value })} />
+                  <p className="text-xs text-amber-700 mt-1">Cannot reduce below {editingRoom.beds.filter((b) => ["occupied", "on_notice", "reserved"].includes(b.status)).length} occupied/reserved/on-notice beds.</p>
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-700">Monthly Rent (₹)</label>
+                  <input
+                    type="number"
+                    required
+                    disabled={!isOwner}
+                    title={!isOwner ? "Only the Owner can change room rent pricing" : undefined}
+                    className="w-full mt-1 px-3 py-2 border rounded-lg text-sm disabled:bg-slate-100 disabled:text-slate-500"
+                    value={editRoomForm.baseRentRupees}
+                    onChange={(e) => setEditRoomForm({ ...editRoomForm, baseRentRupees: e.target.value })}
+                  />
+                  {!isOwner && <p className="text-[10px] text-slate-500 mt-1">Owner-controlled pricing (read-only for Warden).</p>}
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700">Amenities (comma-separated)</label>
+                <input type="text" placeholder="e.g. WiFi, AC, Wardrobe" className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={editRoomForm.amenities} onChange={(e) => setEditRoomForm({ ...editRoomForm, amenities: e.target.value })} />
+              </div>
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input type="checkbox" checked={editRoomForm.hasAc} onChange={(e) => setEditRoomForm({ ...editRoomForm, hasAc: e.target.checked })} />
+                Air Conditioned (AC)
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowEditRoom(false)} className="px-4 py-2 text-sm border rounded-lg">Cancel</button>
+                <button type="submit" className="px-4 py-2 text-sm bg-indigo-600 text-white rounded-lg font-medium">Update Room</button>
               </div>
             </form>
           </div>

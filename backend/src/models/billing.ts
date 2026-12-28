@@ -226,3 +226,45 @@ const expenseSchema = new Schema<IExpense>(
 );
 
 export const Expense = mongoose.model<IExpense>("Expense", expenseSchema);
+
+/* 14. Billing reminders (idempotent, sent by the scheduled job) */
+export type BillingReminderType = "before" | "on_due" | "after";
+
+export interface IReminder {
+  _id: Types.ObjectId;
+  orgId: Types.ObjectId;
+  hostelId: Types.ObjectId;
+  residentId: Types.ObjectId;
+  invoiceId: Types.ObjectId;
+  reminderType: BillingReminderType;
+  scheduledFor: Date;
+  sentAt?: Date;
+  status: "pending" | "sent" | "failed" | "skipped";
+  channel: "email" | "sms" | "whatsapp";
+  messageId?: string;
+  error?: string;
+  key: string;
+  createdAt: Date;
+}
+
+const reminderSchema = new Schema<IReminder>(
+  {
+    orgId: { type: Schema.Types.ObjectId, ref: "Organisation", required: true, index: true },
+    hostelId: { type: Schema.Types.ObjectId, ref: "Hostel", required: true, index: true },
+    residentId: { type: Schema.Types.ObjectId, ref: "Resident", required: true, index: true },
+    invoiceId: { type: Schema.Types.ObjectId, ref: "Invoice", required: true, index: true },
+    reminderType: { type: String, enum: ["before", "on_due", "after"], required: true },
+    scheduledFor: { type: Date, required: true },
+    sentAt: { type: Date },
+    status: { type: String, enum: ["pending", "sent", "failed", "skipped"], default: "pending" },
+    channel: { type: String, enum: ["email", "sms", "whatsapp"], required: true },
+    messageId: { type: String },
+    error: { type: String },
+    key: { type: String, required: true, unique: true },
+  },
+  { timestamps: true }
+);
+
+reminderSchema.index({ invoiceId: 1, reminderType: 1, scheduledFor: 1 }, { unique: true });
+
+export const Reminder = mongoose.model<IReminder>("Reminder", reminderSchema);

@@ -24,6 +24,7 @@ import { HostelsView } from "./HostelsView";
 import { StaffView } from "./StaffView";
 import { SuperAdminView } from "./SuperAdminView";
 import { ResidentPortalView } from "./ResidentPortalView";
+import { StaffDashboardView } from "./StaffDashboardView";
 
 interface HostelOption {
   _id: string;
@@ -76,7 +77,11 @@ export function AppShell({
       const detail = (e as CustomEvent<string>).detail;
       onLogout(detail || "Your session is no longer valid. Please sign in again.");
     };
+    const handleBedsChanged = () => {
+      refreshHostels();
+    };
     window.addEventListener("hms:session-invalid", handleSessionInvalid);
+    window.addEventListener("hms:beds-changed", handleBedsChanged);
 
     // Refresh live user/org state (catches deactivated staff, changed role, or suspended org immediately)
     apiFetch<{ user: AuthUser & { _id?: string }; organisation: OrganisationInfo | null }>("/auth/me")
@@ -94,12 +99,16 @@ export function AppShell({
 
     return () => {
       window.removeEventListener("hms:session-invalid", handleSessionInvalid);
+      window.removeEventListener("hms:beds-changed", handleBedsChanged);
     };
   }, []);
 
   useEffect(() => {
     refreshHostels();
   }, [user.role]);
+
+  const isAccountant = user.role === "accountant";
+  const isWarden = user.role === "warden";
 
   const navItems =
     user.role === "super_admin"
@@ -108,6 +117,19 @@ export function AppShell({
       ? [{ id: "portal", label: "Resident Portal", icon: LayoutDashboard }]
       : user.role === "guard"
       ? [{ id: "operations", label: "Gate & Visitors", icon: ClipboardList }]
+      : isAccountant
+      ? [
+          { id: "overview", label: "Finance Dashboard", icon: LayoutDashboard },
+          { id: "billing", label: "Billing & Receipts", icon: CreditCard },
+        ]
+      : isWarden
+      ? [
+          { id: "overview", label: "Operations Dashboard", icon: LayoutDashboard },
+          { id: "beds", label: "Bed Map", icon: BedDouble },
+          { id: "residents", label: "Residents & Leads", icon: Users },
+          { id: "operations", label: "Ops & Gate", icon: ClipboardList },
+          { id: "community", label: "Notices & Reports", icon: Bell },
+        ]
       : [
           { id: "overview", label: "Dashboard", icon: LayoutDashboard },
           { id: "hostels", label: "Hostels", icon: Building2 },
@@ -122,7 +144,7 @@ export function AppShell({
   const isOwner = user.role === "owner";
   const isReadOnly = org?.subscriptionStatus === "suspended" || org?.subscriptionStatus === "read_only";
   const canEditCore = !isReadOnly && (user.role === "owner" || user.role === "warden");
-  const canEditBilling = !isReadOnly && (user.role === "owner" || user.role === "accountant" || user.role === "warden");
+  const canEditBilling = !isReadOnly && (user.role === "owner" || user.role === "accountant");
 
   return (
     <div className="min-h-screen flex bg-slate-50">
@@ -247,7 +269,12 @@ export function AppShell({
         <main className="p-6 max-w-7xl w-full mx-auto">
           {activeTab === "admin" && <SuperAdminView />}
           {activeTab === "portal" && <ResidentPortalView user={user} />}
-          {activeTab === "overview" && <OverviewView hostelId={selectedHostelId} onNavigate={setActiveTab} />}
+          {activeTab === "overview" &&
+            (user.role === "owner" ? (
+              <OverviewView hostelId={selectedHostelId} onNavigate={setActiveTab} />
+            ) : (
+              <StaffDashboardView role={user.role as "warden" | "accountant"} hostelId={selectedHostelId} onNavigate={setActiveTab} />
+            ))}
           {activeTab === "hostels" && (
             <HostelsView
               isOwner={isOwner}
@@ -257,11 +284,23 @@ export function AppShell({
             />
           )}
           {activeTab === "staff" && <StaffView isOwner={isOwner} isReadOnly={isReadOnly} />}
-          {activeTab === "beds" && <BedMapView hostelId={selectedHostelId} canEdit={canEditCore} />}
-          {activeTab === "residents" && <ResidentsView hostelId={selectedHostelId} canEdit={canEditCore} />}
+          {activeTab === "beds" && <BedMapView hostelId={selectedHostelId} canEdit={canEditCore} isOwner={isOwner} />}
+          {activeTab === "residents" && (
+            <ResidentsView
+              hostelId={selectedHostelId}
+              canEdit={canEditCore}
+              canSettle={user.role === "owner" || user.role === "accountant"}
+            />
+          )}
           {activeTab === "billing" && <BillingView hostelId={selectedHostelId} canEdit={canEditBilling} />}
           {activeTab === "operations" && <OperationsView hostelId={selectedHostelId} role={user.role} />}
-          {activeTab === "community" && <CommunityView hostelId={selectedHostelId} canEdit={canEditCore} />}
+          {activeTab === "community" && (
+            <CommunityView
+              hostelId={selectedHostelId}
+              canEdit={canEditCore}
+              canViewFinanceReports={user.role === "owner" || user.role === "accountant"}
+            />
+          )}
         </main>
       </div>
     </div>

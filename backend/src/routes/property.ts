@@ -58,7 +58,8 @@ router.get(
     );
 
     const orgId = req.auth!.orgId;
-    const planUsage = orgId ? await checkBedLimit(orgId, 0) : null;
+    const canViewPlanUsage = req.auth!.role === "owner" || req.auth!.role === "super_admin";
+    const planUsage = orgId && canViewPlanUsage ? await checkBedLimit(orgId, 0) : null;
 
     res.json({ hostels: enriched, planUsage });
   })
@@ -353,6 +354,7 @@ router.post(
 /* BED-2: Colour-coded Bed Map (grouped by floor -> room -> beds) */
 router.get(
   "/bed-map",
+  requireRoles("owner", "warden", "accountant"),
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const filter = getOrgFilter(req, hostelId);
@@ -396,10 +398,10 @@ router.get(
   })
 );
 
-/* BED-1: Bulk create rooms and beds */
+/* BED-1: Bulk create rooms and beds (Owner only — controls room inventory & pricing) */
 router.post(
   "/rooms/bulk",
-  requireRoles("owner", "warden"),
+  requireRoles("owner"),
   asyncHandler(async (req, res) => {
     const schema = z.object({
       hostelId: z.string(),
@@ -466,6 +468,144 @@ router.post(
     });
 
     res.status(201).json({ created, warning: limitCheck.warning ? "Approaching 90% of bed limit" : undefined });
+  })
+);
+
+/* BED-3: Update room (number, floor, rent, AC, amenities; safe bed capacity changes) */
+router.patch(
+  "/rooms/:id",
+  requireRoles("owner", "warden"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      floor: z.number().int().min(1).optional(),
+      number: z.string().min(1).max(20).optional(),
+      baseRentRupees: z.number().positive().optional(),
+      hasAc: z.boolean().optional(),
+      amenities: z.array(z.string()).optional(),
+      sharing: z.number().int().min(1).max(12).optional(), // only allow increase or no-op
+    }).strict();
+
+    const data = schema.parse(req.body);
+    if (data.baseRentRupees !== undefined && req.auth!.role !== "owner") {
+      res.status(403).json({ error: "Only the Owner can change room rent pricing." });
+      return;
+    }
+    const filter = getOrgFilter(req);
+    const roomId = String(req.params.id);
+
+    if (!Types.ObjectId.isValid(roomId)) {
+      res.status(400).json({ error: "Invalid room id" });
+      return;
+    }
+
+    const room = await Room.findOne({ _id: new Types.ObjectId(roomId), ...filter });
+    if (!room) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+
+    // Check subscription status (read-only if suspended)
+    if (req.auth!.orgId) {
+      const org = await Organisation.findById(req.auth!.orgId).lean();
+      if (org?.subscriptionStatus === "suspended") {
+        res.status(403).json({ error: "Organisation is suspended. Read-only mode enforced." });
+        return;
+      }
+    }
+
+    // Validate duplicate room number within same hostel (allow same number if not changing)
+    if (data.number !== undefined && data.number !== room.number) {
+      const dup = await Room.findOne({ hostelId: room.hostelId, number: data.number }).lean();
+      if (dup) {
+        res.status(409).json({ error: `Room number "${data.number}" already exists in this hostel.` });
+        return;
+      }
+    }
+
+    // Handle bed capacity changes (can only increase or stay same)
+    if (data.sharing !== undefined) {
+      const currentBeds = await Bed.countDocuments({ roomId });
+      const occupiedBeds = await Bed.countDocuments({
+        roomId,
+        status: { $in: ["occupied", "on_notice", "reserved"] },
+      });
+
+      if (data.sharing < occupiedBeds) {
+        res.status(409).json({
+          error: `Cannot reduce bed capacity below occupied beds (${occupiedBeds} occupied/reserved/on-notice). Current capacity: ${currentBeds}.`,
+        });
+        return;
+      }
+
+      if (data.sharing > currentBeds) {
+        // Add new vacant beds
+        const addCount = data.sharing - currentBeds;
+        const labels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L"];
+        const usedLabels = new Set((await Bed.find({ roomId }).select("label").lean()).map((b) => b.label));
+        const newLabels = labels.filter((l) => !usedLabels.has(l)).slice(0, addCount);
+
+        if (newLabels.length < addCount) {
+          res.status(400).json({ error: `Cannot add ${addCount} beds; only ${newLabels.length} labels available.` });
+          return;
+        }
+
+        // Check plan bed limit for new beds
+        const limitCheck = await checkBedLimit(req.auth!.orgId!, addCount);
+        if (!limitCheck.allowed) {
+          res.status(403).json({
+            error: `Bed limit exceeded! Plan allows ${limitCheck.limit} beds (currently ${limitCheck.currentBeds}).`,
+          });
+          return;
+        }
+
+        await Bed.insertMany(
+          newLabels.map((label) => ({
+            orgId: room.orgId,
+            hostelId: room.hostelId,
+            roomId: room._id,
+            label,
+            status: "vacant",
+          }))
+        );
+      }
+      // If sharing < currentBeds, beds already exist and can't be deleted; only vacant beds allowed anyway
+    }
+
+    // Update room fields
+    const update: Record<string, unknown> = {};
+    if (data.floor !== undefined) update.floor = data.floor;
+    if (data.number !== undefined) update.number = data.number;
+    if (data.baseRentRupees !== undefined) update.baseRentPaise = rupeesToPaise(data.baseRentRupees);
+    if (data.hasAc !== undefined) update.hasAc = data.hasAc;
+    if (data.amenities !== undefined) update.amenities = data.amenities;
+    if (data.sharing !== undefined) update.sharing = data.sharing;
+
+    const before = {
+      number: room.number,
+      floor: room.floor,
+      sharing: room.sharing,
+      baseRentPaise: room.baseRentPaise,
+      hasAc: room.hasAc,
+    };
+
+    const updatedRoom = await Room.findByIdAndUpdate(roomId, { $set: update }, { new: true, runValidators: true });
+    if (!updatedRoom) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+
+    await logAudit({
+      orgId: room.orgId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "ROOM_UPDATED",
+      entity: "room",
+      entityId: room._id.toString(),
+      before,
+      after: update,
+    });
+
+    res.json({ room: updatedRoom });
   })
 );
 

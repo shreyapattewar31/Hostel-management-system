@@ -9,6 +9,8 @@ if (redisUrl) {
 
 process.env.NODE_ENV = "test";
 process.env.ENABLE_DEMO_AUTH = "false";
+process.env.MOCK_EMAIL = "true";
+process.env.MOCK_WHATSAPP = "true";
 process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/hostel_saas_phase1a_test";
 process.env.JWT_SECRET = "isolated-phase1a-test-jwt-secret";
 process.env.RAZORPAY_KEY_ID = "test_key_id";

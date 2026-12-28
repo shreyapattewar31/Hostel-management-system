@@ -1,7 +1,19 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Printer, RotateCcw, Sparkles, X } from "lucide-react";
+import {
+  Bell,
+  Download,
+  FileText,
+  Landmark,
+  Paperclip,
+  Plus,
+  Printer,
+  RotateCcw,
+  Sparkles,
+  X,
+  Zap,
+} from "lucide-react";
 import { apiFetch, formatDate, formatINR } from "@/lib/api";
 
 interface InvoiceRow {
@@ -15,6 +27,7 @@ interface InvoiceRow {
   dueAt: string;
   status: string;
   residentId?: { _id: string; name: string; phone: string };
+  hostelId?: { _id?: string; name: string; code?: string };
 }
 
 interface PaymentRow {
@@ -37,21 +50,144 @@ interface ExpenseRow {
   amountPaise: number;
   date: string;
   status: string;
+  billFile?: string;
   reversedReason?: string;
+  hostelId?: { name: string; code?: string };
+}
+
+interface DepositRow {
+  _id: string;
+  heldPaise: number;
+  refundedPaise: number;
+  status: "held" | "settled" | "forfeited";
+  settlementRef?: string;
+  settledAt?: string;
+  deductions?: Array<{ label: string; amountPaise: number; category: string }>;
+  residentId?: { _id: string; name: string; phone: string; status: string };
+  hostelId?: { name: string; code?: string };
+}
+
+interface ReminderRow {
+  _id: string;
+  reminderType: "before" | "on_due" | "after";
+  channel: string;
+  status: string;
+  scheduledFor?: string;
+  sentAt?: string;
+  createdAt?: string;
+  residentId?: { name: string; phone: string; email?: string };
+  invoiceId?: { invoiceNumber: string; period: string; totalPaise: number; paidPaise: number; status: string };
+  hostelId?: { name: string; code?: string };
+}
+
+interface FinancialReport {
+  filters: { hostelId: string | null; from: string | null; to: string | null };
+  plan: { code: string; canExport: boolean };
+  summary: {
+    totalBilledPaise: number;
+    totalCollectedPaise: number;
+    totalDuesPaise: number;
+    totalExpensesPaise: number;
+    netOperatingPaise: number;
+    totalDepositsHeldPaise: number;
+    totalDepositsRefundedPaise: number;
+    collectionRate: number;
+  };
+  expensesByCategory: Record<string, number>;
+  invoices: InvoiceRow[];
+  payments: PaymentRow[];
+  expenses: ExpenseRow[];
+  deposits: DepositRow[];
+}
+
+interface ResidentOption {
+  _id: string;
+  name: string;
+  phone: string;
+  status: string;
+}
+
+interface SettlementPreview {
+  resident: { _id: string; name: string; status: string };
+  noticePeriodDays: number;
+  noticeGivenDays: number;
+  monthlyRentPaise: number;
+  calculation: {
+    depositHeldPaise: number;
+    unpaidInvoicesPaise: number;
+    unpaidElectricityPaise: number;
+    damagePaise: number;
+    noticeShortfallDays: number;
+    noticeShortfallPaise: number;
+    totalDeductionsPaise: number;
+    refundPaise: number;
+    balanceDuePaise: number;
+  };
+}
+
+type SubTab = "invoices" | "payments" | "expenses" | "deposits" | "reminders" | "reports";
+
+function csvEscape(val: unknown): string {
+  const s = String(val ?? "");
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function downloadCsv(filename: string, headers: string[], rows: Array<Array<unknown>>) {
+  const csv = [headers.map(csvEscape).join(","), ...rows.map((r) => r.map(csvEscape).join(","))].join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: boolean }) {
-  const [subTab, setSubTab] = useState<"invoices" | "payments" | "expenses">("invoices");
+  const [subTab, setSubTab] = useState<SubTab>("invoices");
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
   const [payments, setPayments] = useState<PaymentRow[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
+  const [deposits, setDeposits] = useState<DepositRow[]>([]);
+  const [reminders, setReminders] = useState<ReminderRow[]>([]);
+  const [report, setReport] = useState<FinancialReport | null>(null);
+  const [reportFrom, setReportFrom] = useState("");
+  const [reportTo, setReportTo] = useState("");
+  const [reportLoading, setReportLoading] = useState(false);
+
   const [msg, setMsg] = useState("");
   const [receipt, setReceipt] = useState<PaymentRow | null>(null);
   const [payTarget, setPayTarget] = useState<InvoiceRow | null>(null);
   const [payAmount, setPayAmount] = useState("");
   const [payMode, setPayMode] = useState("upi");
+
+  // Expense form
   const [showExpense, setShowExpense] = useState(false);
-  const [expForm, setExpForm] = useState({ category: "electricity", description: "", amountRupees: "" });
+  const [expForm, setExpForm] = useState({
+    category: "electricity",
+    description: "",
+    amountRupees: "",
+    billFile: "",
+  });
+
+  // Electricity split modal (BIL-2)
+  const [showSplit, setShowSplit] = useState(false);
+  const [splitResidents, setSplitResidents] = useState<ResidentOption[]>([]);
+  const [splitPeriod, setSplitPeriod] = useState(new Date().toISOString().slice(0, 7));
+  const [splitTotal, setSplitTotal] = useState("");
+  const [splitShares, setSplitShares] = useState<Record<string, string>>({});
+  const [splitPreview, setSplitPreview] = useState<Array<{ residentId: string; daysStayed: number; amountPaise: number }> | null>(null);
+
+  // Deposit settlement modal (RES-5)
+  const [settleTarget, setSettleTarget] = useState<DepositRow | null>(null);
+  const [settlePreview, setSettlePreview] = useState<SettlementPreview | null>(null);
+  const [settleForm, setSettleForm] = useState({
+    noticeGivenDays: "30",
+    electricityRupees: "0",
+    damageRupees: "0",
+    inspectionNote: "Room inspected and cleared",
+    settlementRef: "",
+  });
 
   const load = () => {
     const q = hostelId ? `?hostelId=${hostelId}` : "";
@@ -59,18 +195,48 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
       apiFetch<{ invoices: InvoiceRow[] }>(`/invoices${q}`),
       apiFetch<{ payments: PaymentRow[] }>(`/payments${q}`),
       apiFetch<{ expenses: ExpenseRow[] }>(`/expenses${q}`),
+      apiFetch<{ deposits: DepositRow[] }>(`/deposits${q}`).catch(() => ({ deposits: [] })),
+      apiFetch<{ reminders: ReminderRow[] }>(`/reminders${q}`).catch(() => ({ reminders: [] })),
     ])
-      .then(([i, p, e]) => {
+      .then(([i, p, e, d, r]) => {
         setInvoices(i.invoices || []);
         setPayments(p.payments || []);
         setExpenses(e.expenses || []);
+        setDeposits(d.deposits || []);
+        setReminders(r.reminders || []);
       })
       .catch(console.error);
   };
 
+  const loadReport = async () => {
+    setReportLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (hostelId) params.set("hostelId", hostelId);
+      if (reportFrom) params.set("from", reportFrom);
+      if (reportTo) params.set("to", reportTo);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const data = await apiFetch<FinancialReport>(`/reports/financial${qs}`);
+      setReport(data);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to load financial report");
+    } finally {
+      setReportLoading(false);
+    }
+  };
+
   useEffect(() => {
+    setMsg("");
     load();
   }, [hostelId]);
+
+  useEffect(() => {
+    setMsg("");
+  }, [subTab]);
+
+  useEffect(() => {
+    if (subTab === "reports") loadReport();
+  }, [subTab, hostelId, reportFrom, reportTo]);
 
   const handleGenerate = async (preview: boolean) => {
     if (!hostelId) return setMsg("Please select a specific hostel first.");
@@ -88,6 +254,55 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
       if (!preview) load();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Generation failed");
+    }
+  };
+
+  const openElectricitySplit = async () => {
+    if (!hostelId) return setMsg("Please select a specific hostel first.");
+    setSplitPreview(null);
+    setShowSplit(true);
+    try {
+      const res = await apiFetch<{ residents: ResidentOption[] }>(`/residents?hostelId=${hostelId}`);
+      const active = (res.residents || []).filter((r) => r.status === "active" || r.status === "on_notice");
+      setSplitResidents(active);
+      const defaults: Record<string, string> = {};
+      for (const r of active) defaults[r._id] = "30";
+      setSplitShares(defaults);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to load residents for split");
+    }
+  };
+
+  const handleElectricitySplit = async (apply: boolean) => {
+    if (!hostelId) return setMsg("Please select a specific hostel first.");
+    const shares = splitResidents
+      .map((r) => ({ residentId: r._id, daysStayed: Number(splitShares[r._id] || 0) }))
+      .filter((s) => s.daysStayed > 0);
+    if (!shares.length || Number(splitTotal) <= 0) {
+      return setMsg("Enter a positive bill amount and at least one resident with days stayed.");
+    }
+    try {
+      const res = await apiFetch<{
+        split: Array<{ residentId: string; daysStayed: number; amountPaise: number }>;
+        applied?: Array<{ residentId: string; invoiceId: string; created: boolean }>;
+      }>("/invoices/split-electricity", {
+        method: "POST",
+        body: JSON.stringify({
+          hostelId,
+          period: splitPeriod,
+          totalRupees: Number(splitTotal),
+          shares,
+          apply,
+        }),
+      });
+      setSplitPreview(res.split);
+      if (apply) {
+        setMsg(`Electricity bill split and applied to ${res.applied?.length || 0} resident invoice(s).`);
+        setShowSplit(false);
+        load();
+      }
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Electricity split failed");
     }
   };
 
@@ -138,10 +353,11 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
           category: expForm.category,
           description: expForm.description,
           amountRupees: Number(expForm.amountRupees),
+          billFile: expForm.billFile.trim() || undefined,
         }),
       });
       setShowExpense(false);
-      setExpForm({ category: "electricity", description: "", amountRupees: "" });
+      setExpForm({ category: "electricity", description: "", amountRupees: "", billFile: "" });
       setMsg("Expense recorded!");
       load();
     } catch (err) {
@@ -149,42 +365,233 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
     }
   };
 
+  const handleExpenseFileSelect = (file: File | null) => {
+    if (!file) return;
+    if (file.size > 1_000_000) {
+      setMsg("Bill file must be under 1 MB or paste a cloud file URL.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setExpForm((prev) => ({ ...prev, billFile: reader.result as string }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleReverseExpense = async (ex: ExpenseRow) => {
+    const reason = prompt(`Enter reversal reason for "${ex.description}" (expenses are never deleted):`);
+    if (!reason) return;
+    try {
+      await apiFetch(`/expenses/${ex._id}/reverse`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      setMsg("Expense reversed and logged in audit trail.");
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Expense reversal failed");
+    }
+  };
+
+  const fetchSettlementPreview = async (
+    residentId: string,
+    opts?: { noticeGivenDays?: string; electricityRupees?: string; damageRupees?: string }
+  ) => {
+    const params = new URLSearchParams();
+    const ng = opts?.noticeGivenDays ?? settleForm.noticeGivenDays;
+    const el = opts?.electricityRupees ?? settleForm.electricityRupees;
+    const dm = opts?.damageRupees ?? settleForm.damageRupees;
+    if (ng !== "") params.set("noticeGivenDays", ng);
+    if (el !== "") params.set("electricityRupees", el);
+    if (dm !== "") params.set("damageRupees", dm);
+    const data = await apiFetch<SettlementPreview>(`/residents/${residentId}/settlement-preview?${params.toString()}`);
+    setSettlePreview(data);
+  };
+
+  const openSettleModal = async (dep: DepositRow) => {
+    if (!dep.residentId?._id) return;
+    setSettleTarget(dep);
+    setSettlePreview(null);
+    const defaults = {
+      noticeGivenDays: "30",
+      electricityRupees: "0",
+      damageRupees: "0",
+      inspectionNote: "Room inspected and cleared",
+      settlementRef: "",
+    };
+    setSettleForm(defaults);
+    try {
+      await fetchSettlementPreview(dep.residentId._id, defaults);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to load settlement preview");
+    }
+  };
+
+  const handleFinalizeSettlement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settleTarget?.residentId?._id) return;
+    try {
+      await apiFetch(`/residents/${settleTarget.residentId._id}/move-out`, {
+        method: "POST",
+        body: JSON.stringify({
+          noticeGivenDays: Number(settleForm.noticeGivenDays || 0),
+          electricityRupees: Number(settleForm.electricityRupees || 0),
+          damageRupees: Number(settleForm.damageRupees || 0),
+          inspectionNote: settleForm.inspectionNote.trim() || "Room inspected and cleared",
+          settlementRef: settleForm.settlementRef.trim() || undefined,
+        }),
+      });
+      setMsg(`Deposit settled for ${settleTarget.residentId.name} and bed released.`);
+      setSettleTarget(null);
+      setSettlePreview(null);
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Settlement failed");
+    }
+  };
+
+  const handleRunScheduler = async () => {
+    try {
+      await apiFetch("/billing/run-scheduled", { method: "POST" });
+      setMsg("Scheduled billing & reminders check completed.");
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to run scheduled billing");
+    }
+  };
+
+  const heldTotalPaise = deposits.filter((d) => d.status === "held").reduce((s, d) => s + d.heldPaise, 0);
+  const refundedTotalPaise = deposits.filter((d) => d.status === "settled").reduce((s, d) => s + (d.refundedPaise || 0), 0);
+
+  const exportCollectionCsv = () => {
+    if (!report || !report.plan.canExport) return;
+    downloadCsv(
+      "collection-report.csv",
+      ["Receipt #", "Date", "Resident", "Hostel", "Mode", "Reference", "Amount (INR)"],
+      report.payments.map((p) => [
+        p.receiptNumber,
+        formatDate(p.paidAt),
+        p.residentId?.name || "",
+        p.hostelId?.name || "",
+        p.mode,
+        p.reference || "",
+        (p.amountPaise / 100).toFixed(2),
+      ])
+    );
+  };
+
+  const exportDuesCsv = () => {
+    if (!report || !report.plan.canExport) return;
+    downloadCsv(
+      "dues-report.csv",
+      ["Invoice #", "Period", "Resident", "Hostel", "Total (INR)", "Late Fee (INR)", "Paid (INR)", "Balance Due (INR)", "Due Date", "Status"],
+      report.invoices.map((i) => {
+        const due = Math.max(0, i.totalPaise + (i.lateFeePaise || 0) - i.paidPaise);
+        return [
+          i.invoiceNumber,
+          i.period,
+          i.residentId?.name || "",
+          i.hostelId?.name || "",
+          (i.totalPaise / 100).toFixed(2),
+          ((i.lateFeePaise || 0) / 100).toFixed(2),
+          (i.paidPaise / 100).toFixed(2),
+          (due / 100).toFixed(2),
+          formatDate(i.dueAt),
+          i.status,
+        ];
+      })
+    );
+  };
+
+  const exportExpensesCsv = () => {
+    if (!report || !report.plan.canExport) return;
+    downloadCsv(
+      "expenses-report.csv",
+      ["Date", "Category", "Description", "Hostel", "Amount (INR)", "Status"],
+      report.expenses.map((ex) => [
+        formatDate(ex.date),
+        ex.category,
+        ex.description,
+        ex.hostelId?.name || "",
+        (ex.amountPaise / 100).toFixed(2),
+        ex.status,
+      ])
+    );
+  };
+
+  const tabMeta: Array<{ id: SubTab; label: string; count?: number }> = [
+    { id: "invoices", label: "invoices", count: invoices.length },
+    { id: "payments", label: "payments", count: payments.length },
+    { id: "expenses", label: "expenses", count: expenses.length },
+    { id: "deposits", label: "deposits", count: deposits.length },
+    { id: "reminders", label: "reminders", count: reminders.length },
+    { id: "reports", label: "reports" },
+  ];
+
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-1 bg-white p-1 rounded-lg border border-slate-200">
-          {(["invoices", "payments", "expenses"] as const).map((t) => (
+      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
+        <div className="flex flex-wrap gap-1 bg-white p-1 rounded-lg border border-slate-200">
+          {tabMeta.map((t) => (
             <button
-              key={t}
-              onClick={() => setSubTab(t)}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md capitalize ${subTab === t ? "bg-indigo-600 text-white" : "text-slate-600 hover:bg-slate-50"}`}
+              key={t.id}
+              onClick={() => setSubTab(t.id)}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-md capitalize ${
+                subTab === t.id ? "bg-indigo-600 text-white" : "text-slate-600 hover:bg-slate-50"
+              }`}
             >
-              {t} ({t === "invoices" ? invoices.length : t === "payments" ? payments.length : expenses.length})
+              {t.label}
+              {typeof t.count === "number" ? ` (${t.count})` : ""}
             </button>
           ))}
         </div>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {canEdit && subTab === "invoices" && (
             <>
-              <button onClick={() => handleGenerate(true)} className="px-3 py-2 text-xs font-semibold border border-slate-300 bg-white rounded-lg hover:border-indigo-400">
+              <button
+                onClick={openElectricitySplit}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-amber-300 bg-amber-50 text-amber-800 rounded-lg hover:bg-amber-100"
+              >
+                <Zap className="w-3.5 h-3.5" /> Electricity Split
+              </button>
+              <button
+                onClick={() => handleGenerate(true)}
+                className="px-3 py-2 text-xs font-semibold border border-slate-300 bg-white rounded-lg hover:border-indigo-400"
+              >
                 Preview Rent Run
               </button>
-              <button onClick={() => handleGenerate(false)} className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">
+              <button
+                onClick={() => handleGenerate(false)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700"
+              >
                 <Sparkles className="w-3.5 h-3.5" /> Generate Monthly Invoices
               </button>
             </>
           )}
           {canEdit && subTab === "expenses" && (
-            <button onClick={() => setShowExpense(true)} className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-lg">
+            <button
+              onClick={() => setShowExpense(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-lg"
+            >
               <Plus className="w-3.5 h-3.5" /> Record Expense
+            </button>
+          )}
+          {canEdit && subTab === "reminders" && (
+            <button
+              onClick={handleRunScheduler}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700"
+            >
+              <Bell className="w-3.5 h-3.5" /> Run Scheduled Billing
             </button>
           )}
         </div>
       </div>
 
       {msg && (
-        <div className="p-3 bg-indigo-50 border border-indigo-200 text-indigo-800 text-sm rounded-lg flex justify-between">
+        <div className="p-3 bg-indigo-50 border border-indigo-200 text-indigo-800 text-sm rounded-lg flex justify-between no-print">
           <span>{msg}</span>
           <button onClick={() => setMsg("")}><X className="w-4 h-4" /></button>
         </div>
@@ -243,6 +650,9 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
                   </tr>
                 );
               })}
+              {invoices.length === 0 && (
+                <tr><td colSpan={7} className="px-4 py-6 text-center text-xs text-slate-400">No invoices found.</td></tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -286,6 +696,9 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
                   </td>
                 </tr>
               ))}
+              {payments.length === 0 && (
+                <tr><td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-400">No payments recorded yet.</td></tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -298,23 +711,291 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
               <tr>
                 <th className="text-left px-4 py-3">Category</th>
                 <th className="text-left px-4 py-3">Description</th>
+                <th className="text-left px-4 py-3">Bill</th>
                 <th className="text-left px-4 py-3">Date</th>
                 <th className="text-left px-4 py-3">Amount</th>
                 <th className="text-left px-4 py-3">Status</th>
+                <th className="text-right px-4 py-3">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {expenses.map((ex) => (
-                <tr key={ex._id}>
+                <tr key={ex._id} className={ex.status === "reversed" ? "opacity-60" : ""}>
                   <td className="px-4 py-3 text-xs font-semibold capitalize">{ex.category}</td>
-                  <td className="px-4 py-3 text-xs">{ex.description}</td>
+                  <td className="px-4 py-3 text-xs">
+                    <div>{ex.description}</div>
+                    {ex.reversedReason && <div className="text-[10px] text-rose-600 mt-0.5">Reversed: {ex.reversedReason}</div>}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    {ex.billFile ? (
+                      <a
+                        href={ex.billFile}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-medium"
+                      >
+                        <Paperclip className="w-3 h-3" /> View Bill
+                      </a>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-xs text-slate-500">{formatDate(ex.date)}</td>
                   <td className="px-4 py-3 text-xs font-semibold text-rose-600">{formatINR(ex.amountPaise)}</td>
-                  <td className="px-4 py-3 text-xs capitalize">{ex.status}</td>
+                  <td className="px-4 py-3">
+                    <span className={`px-2 py-0.5 rounded-full text-xs font-semibold capitalize ${
+                      ex.status === "recorded" ? "bg-emerald-50 text-emerald-700" : "bg-slate-200 text-slate-700"
+                    }`}>
+                      {ex.status}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    {canEdit && ex.status === "recorded" && (
+                      <button
+                        onClick={() => handleReverseExpense(ex)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-rose-700 border border-rose-200 rounded-md hover:bg-rose-50"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Reverse
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
+              {expenses.length === 0 && (
+                <tr><td colSpan={7} className="px-4 py-6 text-center text-xs text-slate-400">No expenses recorded yet.</td></tr>
+              )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {subTab === "deposits" && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+              <div className="text-xs font-semibold uppercase text-slate-500 flex items-center gap-1.5">
+                <Landmark className="w-3.5 h-3.5 text-amber-600" /> Security Deposits Held (Liability)
+              </div>
+              <div className="text-2xl font-bold text-slate-900 mt-1">{formatINR(heldTotalPaise)}</div>
+              <div className="text-xs text-slate-500 mt-0.5">Tracked as refundable liability — never counted as income.</div>
+            </div>
+            <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+              <div className="text-xs font-semibold uppercase text-slate-500">Total Refunded (Settled)</div>
+              <div className="text-2xl font-bold text-emerald-700 mt-1">{formatINR(refundedTotalPaise)}</div>
+              <div className="text-xs text-slate-500 mt-0.5">{deposits.filter((d) => d.status === "settled").length} completed settlement(s)</div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                <tr>
+                  <th className="text-left px-4 py-3">Resident</th>
+                  <th className="text-left px-4 py-3">Hostel</th>
+                  <th className="text-left px-4 py-3">Held</th>
+                  <th className="text-left px-4 py-3">Deductions</th>
+                  <th className="text-left px-4 py-3">Refunded</th>
+                  <th className="text-left px-4 py-3">Status / Ref</th>
+                  <th className="text-right px-4 py-3">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {deposits.map((dep) => {
+                  const totalDeductions = (dep.deductions || []).reduce((s, x) => s + x.amountPaise, 0);
+                  return (
+                    <tr key={dep._id}>
+                      <td className="px-4 py-3">
+                        <div className="text-xs font-semibold text-slate-900">{dep.residentId?.name || "—"}</div>
+                        <div className="text-[11px] text-slate-500 capitalize">{dep.residentId?.status?.replace("_", " ") || ""}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">{dep.hostelId?.name || "—"}</td>
+                      <td className="px-4 py-3 text-xs font-semibold">{formatINR(dep.heldPaise)}</td>
+                      <td className="px-4 py-3 text-xs text-rose-600">{totalDeductions > 0 ? formatINR(totalDeductions) : "—"}</td>
+                      <td className="px-4 py-3 text-xs font-semibold text-emerald-700">{dep.status === "settled" ? formatINR(dep.refundedPaise) : "—"}</td>
+                      <td className="px-4 py-3">
+                        <span className={`px-2 py-0.5 rounded-full text-xs font-semibold capitalize ${
+                          dep.status === "held" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
+                        }`}>
+                          {dep.status}
+                        </span>
+                        {dep.settlementRef && (
+                          <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                            {dep.settlementRef} {dep.settledAt ? `· ${formatDate(dep.settledAt)}` : ""}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {canEdit && dep.status === "held" && dep.residentId && dep.residentId.status !== "moved_out" && (
+                          <button
+                            onClick={() => openSettleModal(dep)}
+                            className="px-3 py-1 bg-indigo-600 text-white text-xs font-semibold rounded-md hover:bg-indigo-700"
+                          >
+                            Settle Deposit
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {deposits.length === 0 && (
+                  <tr><td colSpan={7} className="px-4 py-6 text-center text-xs text-slate-400">No deposits found.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {subTab === "reminders" && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+              <tr>
+                <th className="text-left px-4 py-3">Resident</th>
+                <th className="text-left px-4 py-3">Invoice</th>
+                <th className="text-left px-4 py-3">Type</th>
+                <th className="text-left px-4 py-3">Channel</th>
+                <th className="text-left px-4 py-3">Scheduled / Sent</th>
+                <th className="text-left px-4 py-3">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {reminders.map((rem) => (
+                <tr key={rem._id}>
+                  <td className="px-4 py-3 text-xs font-medium">{rem.residentId?.name || "—"}</td>
+                  <td className="px-4 py-3 text-xs font-mono">{rem.invoiceId?.invoiceNumber || "—"}</td>
+                  <td className="px-4 py-3 text-xs capitalize">{(rem.reminderType || "").replace("_", " ")}</td>
+                  <td className="px-4 py-3 text-xs uppercase">{rem.channel}</td>
+                  <td className="px-4 py-3 text-xs text-slate-500">{formatDate(rem.sentAt || rem.scheduledFor || rem.createdAt || "")}</td>
+                  <td className="px-4 py-3">
+                    <span className={`px-2 py-0.5 rounded-full text-xs font-semibold capitalize ${
+                      rem.status === "sent" ? "bg-emerald-50 text-emerald-700" : rem.status === "failed" ? "bg-rose-50 text-rose-700" : "bg-amber-50 text-amber-700"
+                    }`}>
+                      {rem.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+              {reminders.length === 0 && (
+                <tr><td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-400">No payment reminders scheduled yet.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {subTab === "reports" && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-end justify-between gap-3 no-print">
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 uppercase mb-1">From Date</label>
+                <input
+                  type="date"
+                  value={reportFrom}
+                  onChange={(e) => setReportFrom(e.target.value)}
+                  className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 uppercase mb-1">To Date</label>
+                <input
+                  type="date"
+                  value={reportTo}
+                  onChange={(e) => setReportTo(e.target.value)}
+                  className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                />
+              </div>
+              {(reportFrom || reportTo) && (
+                <button
+                  onClick={() => { setReportFrom(""); setReportTo(""); }}
+                  className="px-3 py-1.5 text-xs border rounded-lg text-slate-600 hover:bg-slate-50"
+                >
+                  Clear Dates
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={exportCollectionCsv}
+                disabled={!report?.plan.canExport}
+                title={report && !report.plan.canExport ? "Upgrade from Starter plan to export reports" : "Export Collection CSV"}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+              >
+                <Download className="w-3.5 h-3.5" /> Collection CSV
+              </button>
+              <button
+                onClick={exportDuesCsv}
+                disabled={!report?.plan.canExport}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+              >
+                <Download className="w-3.5 h-3.5" /> Dues CSV
+              </button>
+              <button
+                onClick={exportExpensesCsv}
+                disabled={!report?.plan.canExport}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-40"
+              >
+                <Download className="w-3.5 h-3.5" /> Expenses CSV
+              </button>
+              <button
+                onClick={() => window.print()}
+                disabled={!report?.plan.canExport}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-40"
+              >
+                <FileText className="w-3.5 h-3.5" /> Print / PDF
+              </button>
+            </div>
+          </div>
+
+          {report && !report.plan.canExport && (
+            <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg">
+              Your current plan (<strong>{report.plan.code}</strong>) does not include Excel/PDF exports. Upgrade to Growth or higher to enable exports.
+            </div>
+          )}
+
+          {reportLoading && <div className="text-xs text-slate-500">Loading financial report...</div>}
+
+          {report && !reportLoading && (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div className="text-xs text-slate-500 font-medium">Total Billed</div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">{formatINR(report.summary.totalBilledPaise)}</div>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div className="text-xs text-slate-500 font-medium">Rent Collected</div>
+                  <div className="text-xl font-bold text-emerald-700 mt-1">{formatINR(report.summary.totalCollectedPaise)}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">{report.summary.collectionRate}% collection rate</div>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div className="text-xs text-slate-500 font-medium">Pending Dues</div>
+                  <div className="text-xl font-bold text-rose-600 mt-1">{formatINR(report.summary.totalDuesPaise)}</div>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div className="text-xs text-slate-500 font-medium">Net Operating</div>
+                  <div className="text-xl font-bold text-indigo-700 mt-1">{formatINR(report.summary.netOperatingPaise)}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Expenses: {formatINR(report.summary.totalExpensesPaise)}</div>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <h4 className="text-sm font-bold text-slate-900 mb-3">Expenses by Category</h4>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {Object.entries(report.expensesByCategory).map(([cat, amt]) => (
+                    <div key={cat} className="p-3 rounded-lg bg-slate-50 border border-slate-100">
+                      <div className="text-xs uppercase font-semibold text-slate-500">{cat}</div>
+                      <div className="text-sm font-bold text-slate-900 mt-0.5">{formatINR(amt)}</div>
+                    </div>
+                  ))}
+                  {Object.keys(report.expensesByCategory).length === 0 && (
+                    <div className="text-xs text-slate-400">No expenses in selected period.</div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -347,6 +1028,104 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
         </div>
       )}
 
+      {/* Electricity Split Modal (BIL-2) */}
+      {showSplit && (
+        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-lg w-full p-6 shadow-xl max-h-[85vh] overflow-y-auto">
+            <h3 className="font-bold text-slate-900 mb-1">Split Electricity Bill (BIL-2)</h3>
+            <p className="text-xs text-slate-500 mb-4">Split total bill proportionally based on days stayed.</p>
+            <div className="grid grid-cols-2 gap-3 mb-4">
+              <div>
+                <label className="text-xs font-medium text-slate-700">Billing Period</label>
+                <input type="month" className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={splitPeriod} onChange={(e) => setSplitPeriod(e.target.value)} />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700">Total Bill (₹)</label>
+                <input type="number" min="1" placeholder="e.g. 6000" className="w-full mt-1 px-3 py-2 border rounded-lg text-sm" value={splitTotal} onChange={(e) => setSplitTotal(e.target.value)} />
+              </div>
+            </div>
+            <div className="space-y-2 mb-4">
+              {splitResidents.map((r) => {
+                const previewItem = splitPreview?.find((s) => s.residentId === r._id);
+                return (
+                  <div key={r._id} className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-100 bg-slate-50">
+                    <div className="text-xs font-medium text-slate-800">{r.name}</div>
+                    <div className="flex items-center gap-2">
+                      {previewItem && <span className="text-xs font-semibold text-indigo-700">{formatINR(previewItem.amountPaise)}</span>}
+                      <input
+                        type="number"
+                        min="0"
+                        className="w-20 px-2 py-1 border rounded text-xs"
+                        value={splitShares[r._id] ?? "0"}
+                        onChange={(e) => setSplitShares({ ...splitShares, [r._id]: e.target.value })}
+                      />
+                      <span className="text-[11px] text-slate-500">days</span>
+                    </div>
+                  </div>
+                );
+              })}
+              {splitResidents.length === 0 && <div className="text-xs text-slate-400">No active residents found for this hostel.</div>}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowSplit(false)} className="px-4 py-2 text-xs border rounded-lg">Cancel</button>
+              <button type="button" onClick={() => handleElectricitySplit(false)} className="px-4 py-2 text-xs border border-indigo-300 text-indigo-700 rounded-lg font-semibold">Preview Split</button>
+              <button type="button" onClick={() => handleElectricitySplit(true)} className="px-4 py-2 text-xs bg-indigo-600 text-white rounded-lg font-semibold">Apply to Invoices</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settle Deposit Modal (RES-5) */}
+      {settleTarget && (
+        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-md w-full p-6 shadow-xl">
+            <h3 className="font-bold text-slate-900 mb-1">Settle Security Deposit (RES-5)</h3>
+            <p className="text-xs text-slate-500 mb-4">Resident: <strong>{settleTarget.residentId?.name}</strong></p>
+            <form onSubmit={handleFinalizeSettlement} className="space-y-3">
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[11px] font-medium text-slate-700">Notice Days</label>
+                  <input type="number" min="0" className="w-full mt-1 px-2.5 py-1.5 border rounded-lg text-xs" value={settleForm.noticeGivenDays} onChange={(e) => setSettleForm({ ...settleForm, noticeGivenDays: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-[11px] font-medium text-slate-700">Electricity (₹)</label>
+                  <input type="number" min="0" className="w-full mt-1 px-2.5 py-1.5 border rounded-lg text-xs" value={settleForm.electricityRupees} onChange={(e) => setSettleForm({ ...settleForm, electricityRupees: e.target.value })} />
+                </div>
+                <div>
+                  <label className="text-[11px] font-medium text-slate-700">Damage (₹)</label>
+                  <input type="number" min="0" className="w-full mt-1 px-2.5 py-1.5 border rounded-lg text-xs" value={settleForm.damageRupees} onChange={(e) => setSettleForm({ ...settleForm, damageRupees: e.target.value })} />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => settleTarget.residentId?._id && fetchSettlementPreview(settleTarget.residentId._id)}
+                className="text-xs font-semibold text-indigo-600 hover:underline"
+              >
+                Recalculate Preview
+              </button>
+              {settlePreview && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
+                  <div className="flex justify-between"><span>Deposit Held</span><span className="font-semibold">{formatINR(settlePreview.calculation.depositHeldPaise)}</span></div>
+                  <div className="flex justify-between text-rose-600"><span>Unpaid Invoices</span><span>-{formatINR(settlePreview.calculation.unpaidInvoicesPaise)}</span></div>
+                  <div className="flex justify-between text-rose-600"><span>Notice Shortfall ({settlePreview.calculation.noticeShortfallDays}d)</span><span>-{formatINR(settlePreview.calculation.noticeShortfallPaise)}</span></div>
+                  <div className="flex justify-between text-rose-600"><span>Electricity + Damage</span><span>-{formatINR(settlePreview.calculation.unpaidElectricityPaise + settlePreview.calculation.damagePaise)}</span></div>
+                  <div className="border-t pt-1 mt-1 flex justify-between font-bold text-sm text-emerald-700">
+                    <span>Refund Payable</span>
+                    <span>{formatINR(settlePreview.calculation.refundPaise)}</span>
+                  </div>
+                </div>
+              )}
+              <input placeholder="Inspection note" className="w-full px-3 py-2 border rounded-lg text-xs" value={settleForm.inspectionNote} onChange={(e) => setSettleForm({ ...settleForm, inspectionNote: e.target.value })} />
+              <input placeholder="Refund / Settlement Ref (optional)" className="w-full px-3 py-2 border rounded-lg text-xs" value={settleForm.settlementRef} onChange={(e) => setSettleForm({ ...settleForm, settlementRef: e.target.value })} />
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setSettleTarget(null)} className="px-4 py-2 text-xs border rounded-lg">Cancel</button>
+                <button type="submit" className="px-4 py-2 text-xs bg-indigo-600 text-white rounded-lg font-semibold">Confirm Settlement</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Add Expense Modal */}
       {showExpense && (
         <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
@@ -360,10 +1139,26 @@ export function BillingView({ hostelId, canEdit }: { hostelId: string; canEdit: 
                 <option value="salary">Staff Salary</option>
                 <option value="maintenance">Maintenance</option>
                 <option value="internet">Internet</option>
+                <option value="rent">Rent / Lease</option>
                 <option value="other">Other</option>
               </select>
               <input required placeholder="Description" className="w-full px-3 py-2 border rounded-lg text-sm" value={expForm.description} onChange={(e) => setExpForm({ ...expForm, description: e.target.value })} />
               <input type="number" required placeholder="Amount (₹)" className="w-full px-3 py-2 border rounded-lg text-sm" value={expForm.amountRupees} onChange={(e) => setExpForm({ ...expForm, amountRupees: e.target.value })} />
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-slate-600">Bill Photo / Receipt (optional)</label>
+                <input
+                  type="file"
+                  accept="image/*,application/pdf"
+                  onChange={(e) => handleExpenseFileSelect(e.target.files?.[0] || null)}
+                  className="w-full text-xs text-slate-600"
+                />
+                <input
+                  placeholder="Or paste bill URL"
+                  className="w-full px-3 py-1.5 border rounded-lg text-xs"
+                  value={expForm.billFile.startsWith("data:") ? "" : expForm.billFile}
+                  onChange={(e) => setExpForm({ ...expForm, billFile: e.target.value })}
+                />
+              </div>
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setShowExpense(false)} className="px-4 py-2 text-xs border rounded-lg">Cancel</button>
                 <button type="submit" className="px-4 py-2 text-xs bg-indigo-600 text-white rounded-lg font-semibold">Record</button>

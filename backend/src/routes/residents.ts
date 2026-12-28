@@ -91,9 +91,13 @@ router.post(
     const filter = getOrgFilter(req);
 
     const enquiry = await Enquiry.findOne({ _id: req.params.id, ...filter });
-    const bed = await Bed.findOne({ _id: data.bedId, orgId: filter.orgId });
-    if (!enquiry || !bed) {
-      res.status(404).json({ error: "Enquiry or bed not found" });
+    if (!enquiry) {
+      res.status(404).json({ error: "Enquiry not found" });
+      return;
+    }
+    const bed = await Bed.findOne({ _id: data.bedId, orgId: filter.orgId, hostelId: enquiry.hostelId });
+    if (!bed) {
+      res.status(404).json({ error: "Bed not found in the enquiry's hostel" });
       return;
     }
     if (bed.status !== "vacant") {
@@ -194,6 +198,20 @@ router.get(
     // For staff, use org filter
     const filter = getOrgFilter(req, hostelId);
     if (status) filter.status = status;
+
+    // Guard receives minimal gate-directory fields only (no KYC, deposits, dues, or rent pricing)
+    if (req.auth!.role === "guard") {
+      if (!filter.status) filter.status = { $in: ["active", "on_notice"] };
+      const residents = await Resident.find(filter)
+        .select("name phone qrCode status hostelId currentRoomId currentBedId")
+        .populate("hostelId", "name code curfewTime")
+        .populate("currentRoomId", "number floor")
+        .populate("currentBedId", "label")
+        .sort({ name: 1 })
+        .lean();
+      res.json({ residents });
+      return;
+    }
 
     const residents = await Resident.find(filter)
       .populate("hostelId", "name code curfewTime billingSettings")
@@ -543,13 +561,61 @@ router.post(
   })
 );
 
-/* RES-5: Settlement preview (Page 6 exact formula) */
+/* RES-5: Step 2 - Room inspection before financial settlement (Owner & Warden) */
+router.post(
+  "/residents/:id/inspection",
+  requireRoles("owner", "warden"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      damageRupees: z.number().min(0).default(0),
+      inspectionNote: z.string().min(2).default("Room inspected"),
+    });
+    const data = schema.parse(req.body);
+    const residentIdParam = String(req.params.id);
+    if (!Types.ObjectId.isValid(residentIdParam)) {
+      res.status(400).json({ error: "Invalid resident id" });
+      return;
+    }
+    const filter = getOrgFilter(req);
+    const resident = await Resident.findOne({ _id: residentIdParam, ...filter });
+    if (!resident) {
+      res.status(404).json({ error: "Resident not found" });
+      return;
+    }
+    if (resident.status === "moved_out") {
+      res.status(409).json({ error: "Cannot inspect a resident who has already moved out." });
+      return;
+    }
+
+    resident.inspectionDamagePaise = rupeesToPaise(data.damageRupees);
+    resident.inspectionNote = data.inspectionNote;
+    await resident.save();
+
+    await logAudit({
+      orgId: resident.orgId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "RESIDENT_INSPECTED",
+      entity: "resident",
+      entityId: resident._id.toString(),
+      after: { inspectionDamagePaise: resident.inspectionDamagePaise, inspectionNote: data.inspectionNote },
+    });
+
+    res.json({ resident, message: "Room inspection recorded. Ready for Accountant/Owner settlement." });
+  })
+);
+
+/* RES-5: Settlement preview (Owner & Accountant only) */
 router.get(
   "/residents/:id/settlement-preview",
-  requireRoles("owner", "warden", "accountant"),
+  requireRoles("owner", "accountant"),
   asyncHandler(async (req, res) => {
     const filter = getOrgFilter(req);
-    const resident = await Resident.findOne({ _id: req.params.id, orgId: filter.orgId })
+    if (!Types.ObjectId.isValid(String(req.params.id))) {
+      res.status(400).json({ error: "Invalid resident id" });
+      return;
+    }
+    const resident = await Resident.findOne({ _id: req.params.id, ...filter })
       .populate("hostelId", "billingSettings name")
       .lean();
     if (!resident) {
@@ -603,10 +669,10 @@ router.get(
   })
 );
 
-/* RES-5: Finalize move-out (inspect -> settle deposit -> release bed -> deactivate resident user) */
+/* RES-5: Finalize move-out (settle deposit -> refund -> release bed -> deactivate resident user; Owner & Accountant only) */
 router.post(
   "/residents/:id/move-out",
-  requireRoles("owner", "warden", "accountant"),
+  requireRoles("owner", "accountant"),
   asyncHandler(async (req, res) => {
     const schema = z.object({
       noticeGivenDays: z.number().int().min(0).default(30),
@@ -616,11 +682,19 @@ router.post(
       settlementRef: z.string().optional(),
     });
     const data = schema.parse(req.body);
+    if (!Types.ObjectId.isValid(String(req.params.id))) {
+      res.status(400).json({ error: "Invalid resident id" });
+      return;
+    }
     const filter = getOrgFilter(req);
 
     const resident = await Resident.findOne({ _id: req.params.id, ...filter });
     if (!resident) {
       res.status(404).json({ error: "Resident not found" });
+      return;
+    }
+    if (resident.status === "moved_out") {
+      res.status(409).json({ error: "Resident has already moved out and been settled." });
       return;
     }
 
@@ -630,6 +704,11 @@ router.post(
       Allotment.findOne({ residentId: resident._id, status: "active" }),
       Invoice.find({ residentId: resident._id, status: { $in: ["unpaid", "partial"] } }).lean(),
     ]);
+
+    if (deposit && deposit.status === "settled") {
+      res.status(409).json({ error: "Security deposit has already been settled for this resident." });
+      return;
+    }
 
     const unpaidInvoicesPaise = openInvoices.reduce(
       (s, inv) => s + Math.max(0, inv.totalPaise + inv.lateFeePaise - inv.paidPaise),

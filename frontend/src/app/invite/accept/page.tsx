@@ -16,6 +16,11 @@ interface InviteMeta {
   expiresAt: string;
 }
 
+type ApiError = Error & { code?: string };
+
+const STALE_LINK_MESSAGE =
+  "This invitation link is no longer valid. It may have been replaced when the invitation was resent. Please open the latest invitation email or ask your administrator to resend the invitation.";
+
 function AcceptInviteContent() {
   const params = useSearchParams();
   const initialToken = params.get("token") || "";
@@ -35,12 +40,21 @@ function AcceptInviteContent() {
     setVerifying(true);
     try {
       const res = await fetch(`${API_BASE}/staff/invite/verify?token=${encodeURIComponent(tok.trim())}`);
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Invalid or expired invitation");
-      setMeta(data.invitation);
+      const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string; invitation?: InviteMeta };
+      if (!res.ok) {
+        const error = new Error(data.error || "Invalid or expired invitation") as ApiError;
+        error.code = data.code;
+        throw error;
+      }
+      setMeta(data.invitation ?? null);
     } catch (err) {
       setMeta(null);
-      setError(err instanceof Error ? err.message : "Could not verify invitation");
+      const apiError = err as ApiError;
+      if (apiError.code === "INVITATION_NOT_FOUND") {
+        setError(STALE_LINK_MESSAGE);
+      } else {
+        setError(err instanceof Error ? err.message : "Could not verify invitation");
+      }
     } finally {
       setVerifying(false);
     }
@@ -66,11 +80,22 @@ function AcceptInviteContent() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: token.trim(), password }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Failed to activate account");
+      const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      if (!res.ok) {
+        const error = new Error(data.error || "Failed to activate account") as ApiError;
+        error.code = data.code;
+        throw error;
+      }
       setActivated(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Activation failed");
+      const apiError = err as ApiError;
+      if (apiError.code === "INVITATION_NOT_FOUND") {
+        setError(STALE_LINK_MESSAGE);
+      } else if (apiError.code === "INVITATION_EXPIRED") {
+        setError("This invitation has expired. Please ask your administrator to send a new invitation.");
+      } else {
+        setError(err instanceof Error ? err.message : "Activation failed");
+      }
     } finally {
       setBusy(false);
     }

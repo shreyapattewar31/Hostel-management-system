@@ -8,6 +8,8 @@ import { requireAuth, requireRoles, validateOrgHostelIds, getOrgFilter } from ".
 import { asyncHandler } from "../utils/helpers";
 import { logAudit } from "../utils/audit";
 import { createSmsProvider } from "../services/smsProvider";
+import { createEmailService } from "../services/emailService";
+import { createWhatsAppService } from "../services/whatsappService";
 import { rateLimitMiddleware, extractClientIp } from "../services/rateLimiter";
 
 const router = Router();
@@ -46,18 +48,19 @@ publicRouter.get(
     }
 
     const tokenHash = hashInviteToken(token);
+
     const invitation = await StaffInvitation.findOne({ tokenHash, accepted: false })
       .populate("orgId", "name subscriptionStatus")
       .populate("hostelIds", "name code")
       .lean();
 
     if (!invitation) {
-      res.status(404).json({ error: "Invitation not found or already accepted." });
+      res.status(404).json({ error: "Invitation not found or already accepted.", code: "INVITATION_NOT_FOUND" });
       return;
     }
 
     if (invitation.expiresAt < new Date()) {
-      res.status(410).json({ error: "Invitation has expired. Please request a new invitation." });
+      res.status(410).json({ error: "Invitation has expired. Please request a new invitation.", code: "INVITATION_EXPIRED" });
       return;
     }
 
@@ -92,18 +95,19 @@ publicRouter.post(
     const { token, password } = schema.parse(req.body);
 
     const tokenHash = hashInviteToken(token);
+
     const invitation = await StaffInvitation.findOne({
       tokenHash,
       accepted: false,
     }).populate("orgId", "name subscriptionStatus");
 
     if (!invitation) {
-      res.status(404).json({ error: "Invitation not found or already accepted." });
+      res.status(404).json({ error: "Invitation not found or already accepted.", code: "INVITATION_NOT_FOUND" });
       return;
     }
 
     if (invitation.expiresAt < new Date()) {
-      res.status(410).json({ error: "Invitation has expired. Please request a new invitation." });
+      res.status(410).json({ error: "Invitation has expired. Please request a new invitation.", code: "INVITATION_EXPIRED" });
       return;
     }
 
@@ -137,7 +141,7 @@ publicRouter.post(
       { new: true }
     );
     if (!claimed) {
-      res.status(404).json({ error: "Invitation not found or already accepted." });
+      res.status(404).json({ error: "Invitation not found or already accepted.", code: "INVITATION_NOT_FOUND" });
       return;
     }
 
@@ -210,12 +214,22 @@ router.post(
       phone: z.string().trim().regex(/^\+?[0-9]{10,15}$/, "Enter a valid mobile number"),
       role: z.enum(["warden", "accountant", "guard"]),
       hostelIds: z.array(z.string()).min(1),
+      deliveryChannels: z.object({
+        email: z.boolean().default(true),
+        whatsapp: z.boolean().default(false),
+      }).default({ email: true, whatsapp: false }),
     });
     const data = schema.parse(req.body);
     const orgIdStr = req.auth!.orgId!;
     const orgObjId = new Types.ObjectId(orgIdStr);
     const normalizedEmail = data.email.toLowerCase();
     const validatedHostelIds = await validateOrgHostelIds(orgIdStr, data.hostelIds);
+
+    // Validate at least one delivery channel selected
+    if (!data.deliveryChannels.email && !data.deliveryChannels.whatsapp) {
+      res.status(400).json({ error: "At least one delivery channel (Email or WhatsApp) must be selected." });
+      return;
+    }
 
     // Check for existing pending non-expired invitation for same email+org
     const existing = await StaffInvitation.findOne({
@@ -245,6 +259,20 @@ router.post(
     const rawToken = crypto.randomBytes(32).toString("hex");
     const tokenHash = hashInviteToken(rawToken);
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60000); // 7 days
+    const selectedChannels: Array<"email" | "whatsapp"> = [
+      ...(data.deliveryChannels.email ? (["email"] as const) : []),
+      ...(data.deliveryChannels.whatsapp ? (["whatsapp"] as const) : []),
+    ];
+
+    const org = await Organisation.findById(orgObjId).lean();
+    if (!org) {
+      res.status(404).json({ error: "Organisation not found." });
+      return;
+    }
+
+    // Build invitation link
+    const baseUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+    const invitationLink = `${baseUrl}/invite/accept?token=${encodeURIComponent(rawToken)}`;
 
     const invitation = await StaffInvitation.create({
       orgId: orgObjId,
@@ -257,17 +285,99 @@ router.post(
       accepted: false,
       expiresAt,
       invitedBy: new Types.ObjectId(req.auth!.userId),
+      selectedChannels,
+      deliveryChannels: {
+        ...(data.deliveryChannels.email ? { email: { sent: false } } : {}),
+        ...(data.deliveryChannels.whatsapp ? { whatsapp: { sent: false } } : {}),
+      },
     });
 
-    // Send invitation via SMS provider (mock in dev/test; MSG91 stays inactive until approved)
-    const sms = createSmsProvider();
-    let smsDelivered = false;
-    try {
-      await sms.sendOtp(data.phone, rawToken, "invitation");
-      smsDelivered = true;
-    } catch (err) {
-      // Do not fail invitation creation if SMS fails; admin can resend
-      console.error("[staff:invite] SMS delivery failed:", err instanceof Error ? err.message : err);
+    // Get hostel details for email
+    const { Hostel } = await import("../models");
+    const hostels = await Hostel.find({ _id: { $in: validatedHostelIds } }).select("name code").lean();
+
+    const deliveryResults: Record<string, { success: boolean; error?: string }> = {};
+
+    // Send email if selected
+    if (data.deliveryChannels.email) {
+      const emailService = createEmailService();
+      const emailResult = await emailService.sendStaffInvitation({
+        email: normalizedEmail,
+        name: data.name,
+        organisationName: org.name,
+        role: data.role,
+        hostels: hostels as Array<{ _id: any; name: string; code: string }>,
+        invitationLink,
+        expiresInHours: 7 * 24,
+      });
+
+      deliveryResults.email = {
+        success: emailResult.success,
+        error: emailResult.error,
+      };
+
+      if (emailResult.success) {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: true,
+              sentAt: new Date(),
+              messageId: emailResult.messageId,
+            },
+          }
+        );
+      } else {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: false,
+              error: emailResult.error,
+            },
+          }
+        );
+      }
+    }
+
+    // Send WhatsApp if selected
+    if (data.deliveryChannels.whatsapp) {
+      const whatsappService = createWhatsAppService();
+      const whatsappResult = await whatsappService.sendStaffInvitation({
+        phone: data.phone,
+        name: data.name,
+        organisationName: org.name,
+        role: data.role,
+        invitationLink,
+      });
+
+      deliveryResults.whatsapp = {
+        success: whatsappResult.success,
+        error: whatsappResult.error,
+      };
+
+      if (whatsappResult.success) {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.whatsapp": {
+              sent: true,
+              sentAt: new Date(),
+              messageId: whatsappResult.messageId,
+            },
+          }
+        );
+      } else {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.whatsapp": {
+              sent: false,
+              error: whatsappResult.error,
+            },
+          }
+        );
+      }
     }
 
     await logAudit({
@@ -282,10 +392,14 @@ router.post(
         email: invitation.email,
         role: invitation.role,
         hostelIds: validatedHostelIds.map(String),
+        deliveryChannels: Object.keys(deliveryResults),
       },
     });
 
-    res.status(201).json({
+    const anySuccess = Object.values(deliveryResults).some((r) => r.success);
+    const anyFailures = Object.values(deliveryResults).some((r) => !r.success);
+
+    const responseData: any = {
       invitation: {
         id: invitation._id,
         name: invitation.name,
@@ -294,11 +408,16 @@ router.post(
         role: invitation.role,
         expiresAt: invitation.expiresAt,
         status: "pending",
+        deliveryChannels: deliveryResults,
       },
-      message: smsDelivered
-        ? `Invitation created and queued via ${sms.name} SMS provider.`
-        : "Invitation created, but SMS delivery failed. You can resend it.",
-    });
+      message: anySuccess
+        ? anyFailures
+          ? "Invitation sent via some channels but failed on others. Check details above."
+          : "Invitation sent successfully."
+        : "Invitation created but all delivery channels failed. You can resend it.",
+    };
+
+    res.status(201).json(responseData);
   })
 );
 
@@ -355,14 +474,156 @@ router.post(
     invitation.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60000);
     await invitation.save();
 
-    const sms = createSmsProvider();
-    try {
-      await sms.sendOtp(invitation.phone, freshToken, "invitation");
-    } catch {
-      res.status(502).json({
-        error: "Invitation extended and rotated, but SMS delivery failed. Please try resending.",
-      });
+    // Get organisation for email template
+    const org = await Organisation.findById(invitation.orgId).lean();
+    if (!org) {
+      res.status(404).json({ error: "Organisation not found." });
       return;
+    }
+
+    // Build invitation link with new token
+    const baseUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+    const invitationLink = `${baseUrl}/invite/accept?token=${encodeURIComponent(freshToken)}`;
+
+    // Get hostel details for email
+    const { Hostel } = await import("../models");
+    const hostels = await Hostel.find({ _id: { $in: invitation.hostelIds } }).select("name code").lean();
+
+    const selectedChannels: Array<"email" | "whatsapp"> =
+      invitation.selectedChannels && invitation.selectedChannels.length > 0
+        ? invitation.selectedChannels
+        : (Object.keys(invitation.deliveryChannels || {}).filter(
+            (channel) => channel === "email" || channel === "whatsapp"
+          ) as Array<"email" | "whatsapp">);
+
+    if (selectedChannels.length === 0) {
+      selectedChannels.push("email");
+    }
+
+    const deliveryResults: Record<string, { success: boolean; error?: string }> = {};
+
+    // Resend via Email if that channel was selected
+    if (selectedChannels.includes("email")) {
+      const emailService = createEmailService();
+      const emailResult = await emailService.sendStaffInvitation({
+        email: invitation.email,
+        name: invitation.name,
+        organisationName: org.name,
+        role: invitation.role,
+        hostels: hostels as Array<{ _id: any; name: string; code: string }>,
+        invitationLink,
+        expiresInHours: 7 * 24,
+      });
+
+      deliveryResults.email = {
+        success: emailResult.success,
+        error: emailResult.error,
+      };
+
+      if (emailResult.success) {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: true,
+              sentAt: new Date(),
+              messageId: emailResult.messageId,
+            },
+          }
+        );
+      } else {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: false,
+              error: emailResult.error,
+            },
+          }
+        );
+      }
+    }
+
+    // Resend via WhatsApp if that channel was selected
+    if (selectedChannels.includes("whatsapp")) {
+      const whatsappService = createWhatsAppService();
+      const whatsappResult = await whatsappService.sendStaffInvitation({
+        phone: invitation.phone,
+        name: invitation.name,
+        organisationName: org.name,
+        role: invitation.role,
+        invitationLink,
+      });
+
+      deliveryResults.whatsapp = {
+        success: whatsappResult.success,
+        error: whatsappResult.error,
+      };
+
+      if (whatsappResult.success) {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.whatsapp": {
+              sent: true,
+              sentAt: new Date(),
+              messageId: whatsappResult.messageId,
+            },
+          }
+        );
+      } else {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.whatsapp": {
+              sent: false,
+              error: whatsappResult.error,
+            },
+          }
+        );
+      }
+    }
+
+    // If no channels were previously selected, fallback to email
+    if (!Object.keys(deliveryResults).length) {
+      const emailService = createEmailService();
+      const emailResult = await emailService.sendStaffInvitation({
+        email: invitation.email,
+        name: invitation.name,
+        organisationName: org.name,
+        role: invitation.role,
+        hostels: hostels as Array<{ _id: any; name: string; code: string }>,
+        invitationLink,
+        expiresInHours: 7 * 24,
+      });
+
+      deliveryResults.email = {
+        success: emailResult.success,
+        error: emailResult.error,
+      };
+
+      if (emailResult.success) {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: true,
+              sentAt: new Date(),
+              messageId: emailResult.messageId,
+            },
+          }
+        );
+      } else {
+        await StaffInvitation.updateOne(
+          { _id: invitation._id },
+          {
+            "deliveryChannels.email": {
+              sent: false,
+              error: emailResult.error,
+            },
+          }
+        );
+      }
     }
 
     await logAudit({
@@ -372,10 +633,25 @@ router.post(
       action: "STAFF_INVITE_RESENT",
       entity: "staffInvitation",
       entityId: invitation._id.toString(),
-      after: { email: invitation.email, expiresAt: invitation.expiresAt },
+      after: {
+        email: invitation.email,
+        expiresAt: invitation.expiresAt,
+        deliveryChannels: Object.keys(deliveryResults),
+      },
     });
 
-    res.json({ message: "Invitation re-sent via SMS.", expiresAt: invitation.expiresAt });
+    const anySuccess = Object.values(deliveryResults).some((r) => r.success);
+    const anyFailures = Object.values(deliveryResults).some((r) => !r.success);
+
+    res.json({
+      message: anySuccess
+        ? anyFailures
+          ? "Invitation re-sent via some channels but failed on others. Check details."
+          : "Invitation re-sent successfully."
+        : "Re-sending failed on all channels. Please try again.",
+      deliveryChannels: deliveryResults,
+      expiresAt: invitation.expiresAt,
+    });
   })
 );
 

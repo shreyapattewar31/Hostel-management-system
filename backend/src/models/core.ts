@@ -488,6 +488,11 @@ export interface IStaffInvitation {
   usedAt?: Date;
   expiresAt: Date;
   invitedBy?: Types.ObjectId;
+  selectedChannels?: Array<"email" | "whatsapp">;
+  deliveryChannels?: {
+    email?: { sent: boolean; sentAt?: Date; messageId?: string; error?: string };
+    whatsapp?: { sent: boolean; sentAt?: Date; messageId?: string; error?: string };
+  };
   createdAt: Date;
 }
 
@@ -508,6 +513,25 @@ const staffInvitationSchema = new Schema<IStaffInvitation>(
     usedAt: { type: Date },
     expiresAt: { type: Date, required: true, expires: 0 },
     invitedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    selectedChannels: {
+      type: [String],
+      enum: ["email", "whatsapp"],
+      default: undefined,
+    },
+    deliveryChannels: {
+      email: {
+        sent: { type: Boolean },
+        sentAt: { type: Date },
+        messageId: { type: String },
+        error: { type: String },
+      },
+      whatsapp: {
+        sent: { type: Boolean },
+        sentAt: { type: Date },
+        messageId: { type: String },
+        error: { type: String },
+      },
+    },
   },
   { timestamps: true }
 );

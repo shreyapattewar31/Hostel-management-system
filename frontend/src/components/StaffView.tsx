@@ -41,6 +41,34 @@ interface InvitationRow {
   expiresAt: string;
   isExpired?: boolean;
   createdAt: string;
+  deliveryChannels?: {
+    email?: { sent: boolean; sentAt?: string; messageId?: string; error?: string };
+    whatsapp?: { sent: boolean; sentAt?: string; messageId?: string; error?: string };
+  };
+}
+
+function DeliveryChannel({
+  label,
+  channel,
+}: {
+  label: string;
+  channel?: { sent: boolean; error?: string; sentAt?: string };
+}) {
+  if (!channel) {
+    return <span className="text-slate-400">{label}: not used</span>;
+  }
+  if (channel.sent) {
+    return <span className="text-emerald-600">{label}: sent</span>;
+  }
+  if (channel.error) {
+    return (
+      <span className="text-rose-600" title={channel.error}>
+        {label}: failed — {channel.error.slice(0, 45)}
+        {channel.error.length > 45 ? "..." : ""}
+      </span>
+    );
+  }
+  return <span className="text-slate-400">{label}: not used</span>;
 }
 
 export function StaffView({
@@ -66,6 +94,10 @@ export function StaffView({
     phone: "",
     role: "warden" as "warden" | "accountant" | "guard",
     hostelIds: [] as string[],
+    deliveryChannels: {
+      email: true,
+      whatsapp: false,
+    },
   });
 
   const [editTarget, setEditTarget] = useState<StaffRow | null>(null);
@@ -116,6 +148,10 @@ export function StaffView({
       setError("Please assign at least one hostel.");
       return;
     }
+    if (!inviteForm.deliveryChannels.email && !inviteForm.deliveryChannels.whatsapp) {
+      setError("Please select at least one delivery channel (Email or WhatsApp).");
+      return;
+    }
     setError("");
     setSuccess("");
     setBusy(true);
@@ -128,10 +164,18 @@ export function StaffView({
           phone: inviteForm.phone.trim(),
           role: inviteForm.role,
           hostelIds: inviteForm.hostelIds,
+          deliveryChannels: inviteForm.deliveryChannels,
         }),
       });
       setShowInvite(false);
-      setInviteForm({ name: "", email: "", phone: "", role: "warden", hostelIds: [] });
+      setInviteForm({
+        name: "",
+        email: "",
+        phone: "",
+        role: "warden",
+        hostelIds: [],
+        deliveryChannels: { email: true, whatsapp: false },
+      });
       setSuccess(res.message || "Invitation sent.");
       setTab("invitations");
       load();
@@ -277,6 +321,7 @@ export function StaffView({
                 phone: "",
                 role: "warden",
                 hostelIds: hostels.length === 1 ? [hostels[0]._id] : [],
+                deliveryChannels: { email: true, whatsapp: false },
               });
               setShowInvite(true);
             }}
@@ -390,58 +435,71 @@ export function StaffView({
               No pending invitations. Click &ldquo;Invite Staff&rdquo; to invite a warden, accountant, or guard.
             </div>
           ) : (
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="text-left px-4 py-3">Invitee</th>
-                  <th className="text-left px-4 py-3">Role</th>
-                  <th className="text-left px-4 py-3">Hostels</th>
-                  <th className="text-left px-4 py-3">Expires</th>
-                  {canManage && <th className="text-right px-4 py-3">Actions</th>}
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+              <tr>
+                <th className="text-left px-4 py-3">Invitee</th>
+                <th className="text-left px-4 py-3">Role</th>
+                <th className="text-left px-4 py-3">Hostels</th>
+                <th className="text-left px-4 py-3">Delivery Channels</th>
+                <th className="text-left px-4 py-3">Expires</th>
+                {canManage && <th className="text-right px-4 py-3">Actions</th>}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {invitations.map((inv) => (
+                <tr key={inv._id}>
+                  <td className="px-4 py-3">
+                    <div className="font-semibold text-slate-900">{inv.name}</div>
+                    <div className="text-xs text-slate-500">{inv.email} · {inv.phone}</div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className="px-2 py-0.5 text-[11px] font-semibold uppercase bg-indigo-50 text-indigo-700 rounded-full">
+                      {inv.role}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-600">
+                    {inv.hostelIds?.map((h) => h.name).join(", ") || "—"}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-600">
+                    <div className="flex flex-col gap-1">
+                      <DeliveryChannel label="Email" channel={inv.deliveryChannels?.email} />
+                      <DeliveryChannel label="WhatsApp" channel={inv.deliveryChannels?.whatsapp} />
+                      {inv.deliveryChannels?.email?.sentAt && (
+                        <div className="text-slate-400">
+                          Last email: {formatDateTime(inv.deliveryChannels.email.sentAt)}
+                        </div>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <span className={inv.isExpired ? "text-rose-600 font-semibold" : "text-slate-500"}>
+                      {inv.isExpired ? "Expired" : formatDateTime(inv.expiresAt)}
+                    </span>
+                  </td>
+                  {canManage && (
+                    <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                      <button
+                        disabled={busy}
+                        onClick={() => handleResend(inv)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-indigo-200 text-indigo-700 rounded-md hover:bg-indigo-50"
+                        title="Send a fresh invitation link. Previous links will stop working."
+                      >
+                        <RefreshCw className="w-3 h-3" /> Resend
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => handleRevoke(inv)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-rose-200 text-rose-700 rounded-md hover:bg-rose-50"
+                      >
+                        <Trash2 className="w-3 h-3" /> Revoke
+                      </button>
+                    </td>
+                  )}
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {invitations.map((inv) => (
-                  <tr key={inv._id}>
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900">{inv.name}</div>
-                      <div className="text-xs text-slate-500">{inv.email} · {inv.phone}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="px-2 py-0.5 text-[11px] font-semibold uppercase bg-indigo-50 text-indigo-700 rounded-full">
-                        {inv.role}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      {inv.hostelIds?.map((h) => h.name).join(", ") || "—"}
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <span className={inv.isExpired ? "text-rose-600 font-semibold" : "text-slate-500"}>
-                        {inv.isExpired ? "Expired" : formatDateTime(inv.expiresAt)}
-                      </span>
-                    </td>
-                    {canManage && (
-                      <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          disabled={busy}
-                          onClick={() => handleResend(inv)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-indigo-200 text-indigo-700 rounded-md hover:bg-indigo-50"
-                        >
-                          <RefreshCw className="w-3 h-3" /> Resend
-                        </button>
-                        <button
-                          disabled={busy}
-                          onClick={() => handleRevoke(inv)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-rose-200 text-rose-700 rounded-md hover:bg-rose-50"
-                        >
-                          <Trash2 className="w-3 h-3" /> Revoke
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+              ))}
+            </tbody>
+          </table>
           )}
         </div>
       )}
@@ -494,8 +552,39 @@ export function StaffView({
                   ))}
                 </div>
               </div>
+              <div className="border-t pt-3">
+                <label className="text-xs font-medium text-slate-700 block mb-2">Delivery Channels * (at least one)</label>
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={inviteForm.deliveryChannels.email}
+                      onChange={() =>
+                        setInviteForm({
+                          ...inviteForm,
+                          deliveryChannels: { ...inviteForm.deliveryChannels, email: !inviteForm.deliveryChannels.email },
+                        })
+                      }
+                    />
+                    <span>Send via Email</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={inviteForm.deliveryChannels.whatsapp}
+                      onChange={() =>
+                        setInviteForm({
+                          ...inviteForm,
+                          deliveryChannels: { ...inviteForm.deliveryChannels, whatsapp: !inviteForm.deliveryChannels.whatsapp },
+                        })
+                      }
+                    />
+                    <span>Send via WhatsApp</span>
+                  </label>
+                </div>
+              </div>
               <p className="text-[11px] text-slate-500">
-                SMS delivery runs in mock mode until MSG91 KYC/DLT approval is completed. The invited staff member activates via <code>/invite/accept</code>.
+                Email and WhatsApp delivery results are shown per invitation. WhatsApp requires Meta Cloud API credentials; until then, use email. The invited staff member activates via <code>/invite/accept</code>.
               </p>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setShowInvite(false)} className="px-4 py-2 text-xs border rounded-lg">Cancel</button>

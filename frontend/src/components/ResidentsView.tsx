@@ -33,7 +33,15 @@ interface EnquiryRow {
   hostelId?: { _id: string; name: string };
 }
 
-export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit: boolean }) {
+export function ResidentsView({
+  hostelId,
+  canEdit,
+  canSettle = true,
+}: {
+  hostelId: string;
+  canEdit: boolean;
+  canSettle?: boolean;
+}) {
   const [tab, setTab] = useState<"residents" | "enquiries">("residents");
   const [residents, setResidents] = useState<ResidentRow[]>([]);
   const [enquiries, setEnquiries] = useState<EnquiryRow[]>([]);
@@ -41,6 +49,8 @@ export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit
   const [msg, setMsg] = useState("");
   const [showCheckIn, setShowCheckIn] = useState(false);
   const [settleTarget, setSettleTarget] = useState<ResidentRow | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<ResidentRow | null>(null);
+  const [inspectForm, setInspectForm] = useState({ damageRupees: "0", inspectionNote: "Room inspected" });
   const [settleForm, setSettleForm] = useState({ noticeGivenDays: "20", electricityRupees: "640", damageRupees: "1200", inspectionNote: "Room inspected" });
   const [preview, setPreview] = useState<Record<string, number> | null>(null);
   const [checkInForm, setCheckInForm] = useState({
@@ -76,8 +86,13 @@ export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit
   };
 
   useEffect(() => {
+    setMsg("");
     load();
   }, [hostelId]);
+
+  useEffect(() => {
+    setMsg("");
+  }, [tab]);
 
   const loadSettlementPreview = async (r: ResidentRow, formState = settleForm) => {
     try {
@@ -130,6 +145,25 @@ export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit
       load();
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Move-out failed");
+    }
+  };
+
+  const handleRecordInspection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectTarget) return;
+    try {
+      await apiFetch(`/residents/${inspectTarget._id}/inspection`, {
+        method: "POST",
+        body: JSON.stringify({
+          damageRupees: Number(inspectForm.damageRupees || 0),
+          inspectionNote: inspectForm.inspectionNote.trim() || "Room inspected",
+        }),
+      });
+      setInspectTarget(null);
+      setMsg("Room inspection recorded. Ready for Accountant/Owner financial settlement.");
+      load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Inspection failed");
     }
   };
 
@@ -242,6 +276,17 @@ export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit
                         </button>
                       )}
                       {canEdit && (r.status === "active" || r.status === "on_notice") && (
+                        <button
+                          onClick={() => {
+                            setInspectTarget(r);
+                            setInspectForm({ damageRupees: "0", inspectionNote: "Room inspected" });
+                          }}
+                          className="px-2.5 py-1 text-xs border border-amber-200 text-amber-800 bg-amber-50 rounded-md hover:bg-amber-100"
+                        >
+                          Record Inspection
+                        </button>
+                      )}
+                      {canSettle && (r.status === "active" || r.status === "on_notice") && (
                         <button
                           onClick={() => {
                             setSettleTarget(r);
@@ -360,7 +405,48 @@ export function ResidentsView({ hostelId, canEdit }: { hostelId: string; canEdit
         </div>
       )}
 
-      {/* Move-out Settlement Modal (RES-5 + Page 6 formula) */}
+      {/* Record Inspection Modal (RES-5 Step 2 — Warden / Owner) */}
+      {inspectTarget && (
+        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl max-w-sm w-full p-6 shadow-xl">
+            <div className="flex justify-between items-center mb-3">
+              <h3 className="font-bold text-slate-900">Record Room Inspection</h3>
+              <button onClick={() => setInspectTarget(null)}><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-xs text-slate-500 mb-3">
+              Step 2 of Move-Out for <strong>{inspectTarget.name}</strong>. Financial settlement & refund are handled by the Accountant or Owner.
+            </p>
+            <form onSubmit={handleRecordInspection} className="space-y-3">
+              <div>
+                <label className="text-xs font-medium text-slate-700">Estimated Damage (₹)</label>
+                <input
+                  type="number"
+                  min="0"
+                  className="w-full mt-1 px-3 py-2 border rounded-lg text-sm"
+                  value={inspectForm.damageRupees}
+                  onChange={(e) => setInspectForm({ ...inspectForm, damageRupees: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700">Inspection Note</label>
+                <textarea
+                  rows={3}
+                  required
+                  className="w-full mt-1 px-3 py-2 border rounded-lg text-sm"
+                  value={inspectForm.inspectionNote}
+                  onChange={(e) => setInspectForm({ ...inspectForm, inspectionNote: e.target.value })}
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setInspectTarget(null)} className="px-4 py-2 text-xs border rounded-lg">Cancel</button>
+                <button type="submit" className="px-4 py-2 text-xs bg-amber-600 text-white rounded-lg font-semibold">Save Inspection</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Move-out Settlement Modal (RES-5 + Page 6 formula — Accountant / Owner) */}
       {settleTarget && (
         <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl max-w-md w-full p-6 shadow-xl">

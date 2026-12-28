@@ -10,6 +10,7 @@ import {
   Invoice,
   Payment,
   PaymentOrder,
+  Reminder,
   Resident,
   Room,
 } from "../models";
@@ -36,6 +37,7 @@ import {
   rupeesToPaise,
   splitElectricityByDays,
 } from "../utils/billingRules";
+import { generateMonthlyInvoices } from "../services/invoiceGenerator";
 import { logAudit } from "../utils/audit";
 
 const router = Router();
@@ -183,8 +185,6 @@ export const razorpayWebhookHandler = asyncHandler(async (req, res) => {
 
 router.post("/payments/razorpay-webhook", razorpayWebhookHandler);
 
-router.post("/payments/razorpay-webhook", razorpayWebhookHandler);
-
 router.use(requireAuth);
 
 async function withInvoiceAllocations(payment: any): Promise<any> {
@@ -219,8 +219,9 @@ function publicCheckoutOrder(order: any, invoice: any, resident: any): any {
       invoiceNumber: invoice.invoiceNumber,
       period: invoice.period,
       totalPaise: invoice.totalPaise,
+      lateFeePaise: invoice.lateFeePaise || 0,
       paidPaise: invoice.paidPaise,
-      duePaise: invoice.totalPaise - invoice.paidPaise,
+      duePaise: Math.max(0, invoice.totalPaise + (invoice.lateFeePaise || 0) - invoice.paidPaise),
     },
   };
 }
@@ -261,7 +262,7 @@ router.post(
       return;
     }
 
-    const due = invoice.totalPaise - invoice.paidPaise;
+    const due = Math.max(0, invoice.totalPaise + (invoice.lateFeePaise || 0) - invoice.paidPaise);
     if (due <= 0) {
       res.status(409).json({ error: "Invoice is already fully paid" });
       return;
@@ -445,6 +446,7 @@ router.post(
 /* Resident/staff receipt access; ownership is enforced from the authenticated context. */
 router.get(
   "/payments/:id/receipt",
+  requireRoles("owner", "accountant", "resident"),
   asyncHandler(async (req, res) => {
     const filter = getOrgFilter(req);
     if (req.auth!.role === "resident") {
@@ -466,13 +468,26 @@ router.get(
 /* BIL-1: List invoices */
 router.get(
   "/invoices",
+  requireRoles("owner", "accountant", "resident"),
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const status = req.query.status as string | undefined;
     const period = req.query.period as string | undefined;
+    const from = req.query.from as string | undefined;
+    const to = req.query.to as string | undefined;
     const filter = getOrgFilter(req, hostelId);
     if (status) filter.status = status;
     if (period) filter.period = period;
+    if (from || to) {
+      const dateFilter: Record<string, Date> = {};
+      if (from) dateFilter.$gte = new Date(from);
+      if (to) {
+        const end = new Date(to);
+        end.setHours(23, 59, 59, 999);
+        dateFilter.$lte = end;
+      }
+      filter.dueAt = dateFilter;
+    }
     if (req.auth!.role === "resident") {
       if (!req.auth!.residentId || !Types.ObjectId.isValid(req.auth!.residentId)) {
         res.status(403).json({ error: "Resident profile is not linked to this account" });
@@ -490,122 +505,7 @@ router.get(
   })
 );
 
-/* BIL-1: Generate Monthly Invoices (idempotent + preview mode!) */
-router.post(
-  "/invoices/generate",
-  requireRoles("owner", "accountant"),
-  asyncHandler(async (req, res) => {
-    const schema = z.object({
-      hostelId: z.string(),
-      period: z.string().regex(/^\d{4}-\d{2}$/), // YYYY-MM
-      preview: z.boolean().default(false),
-    });
-    const { hostelId, period, preview } = schema.parse(req.body);
-    const orgId = new Types.ObjectId(req.auth!.orgId!);
-    const hId = await assertHostelAccess(req, hostelId);
-
-    const hostel = await Hostel.findOne({ _id: hId, orgId }).lean();
-    if (!hostel) {
-      res.status(404).json({ error: "Hostel not found" });
-      return;
-    }
-
-    const [year, month] = period.split("-").map(Number);
-    const dueAt = new Date(year, month - 1, hostel.billingSettings.dueDay || 5);
-
-    const allotments = await Allotment.find({ orgId, hostelId: hId, status: "active" })
-      .populate("residentId", "name status expectedStayDays")
-      .lean();
-
-    const items: Array<{ residentId: string; residentName: string; totalPaise: number; gstPaise: number; skipped?: boolean; reason?: string }> = [];
-    let createdCount = 0;
-
-    for (const a of allotments) {
-      const resident = a.residentId as unknown as { _id: Types.ObjectId; name: string; status: string; expectedStayDays?: number };
-      if (!resident || resident.status === "moved_out") continue;
-
-      const existing = await Invoice.findOne({
-        orgId,
-        residentId: resident._id,
-        period,
-        type: "monthly",
-      }).lean();
-
-      if (existing) {
-        items.push({
-          residentId: resident._id.toString(),
-          residentName: resident.name,
-          totalPaise: existing.totalPaise,
-          gstPaise: 0,
-          skipped: true,
-          reason: "Already generated for this period",
-        });
-        continue;
-      }
-
-      const gst = calculateGstPaise({
-        taxableAmountPaise: a.rentPaise,
-        monthlyEquivalentChargePaise: a.rentPaise,
-        expectedContinuousStayDays: resident.expectedStayDays ?? 180,
-        gstEnabled: hostel.billingSettings.gstEnabled,
-        gstRatePercent: hostel.billingSettings.gstRatePercent,
-      });
-
-      const totalPaise = roundToNearestRupeePaise(a.rentPaise + gst.gstPaise);
-      const lines = [
-        { label: `Monthly Rent (${period})`, category: "rent" as const, amountPaise: a.rentPaise },
-      ];
-      if (gst.gstPaise > 0) {
-        lines.push({ label: gst.reason, category: "rent" as const, amountPaise: gst.gstPaise });
-      }
-
-      if (!preview) {
-        await Invoice.create({
-          orgId,
-          hostelId: hId,
-          residentId: resident._id,
-          invoiceNumber: generateDocNumber("INV", new Date(year, month - 1, 1)),
-          period,
-          type: "monthly",
-          lines,
-          totalPaise,
-          paidPaise: 0,
-          dueAt,
-          status: "unpaid",
-        });
-        createdCount++;
-      }
-
-      items.push({
-        residentId: resident._id.toString(),
-        residentName: resident.name,
-        totalPaise,
-        gstPaise: gst.gstPaise,
-      });
-    }
-
-    if (!preview && createdCount > 0) {
-      await logAudit({
-        orgId,
-        userId: req.auth!.userId,
-        userName: req.auth!.name,
-        action: "INVOICES_GENERATED",
-        entity: "invoice",
-        after: { hostelId, period, createdCount },
-      });
-    }
-
-    res.json({
-      preview,
-      period,
-      createdCount,
-      skippedCount: items.filter((x) => x.skipped).length,
-      items,
-    });
-  })
-);
-
-/* BIL-2: Split room electricity by days stayed */
+/* BIL-2: Split room electricity by days stayed (preview or apply to invoices) */
 router.post(
   "/invoices/split-electricity",
   requireRoles("owner", "warden", "accountant"),
@@ -620,11 +520,107 @@ router.post(
           daysStayed: z.number().int().positive(),
         })
       ).min(1),
+      apply: z.boolean().default(false),
+      batchId: z.string().min(1).optional(),
     });
     const data = schema.parse(req.body);
+    const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const hId = await assertHostelAccess(req, data.hostelId);
     const totalPaise = rupeesToPaise(data.totalRupees);
     const split = splitElectricityByDays(totalPaise, data.shares);
-    res.json({ period: data.period, totalPaise, split });
+
+    let applied: Array<{ residentId: string; invoiceId: string; created: boolean }> | undefined;
+    let batchId: string = "";
+    if (data.apply) {
+      batchId = data.batchId || generateDocNumber("ELEC");
+      applied = [];
+      for (const share of split) {
+        const resident = await Resident.findOne({ _id: share.residentId, orgId, hostelId: hId }).lean();
+        if (!resident) continue;
+
+        let invoice = await Invoice.findOne({
+          orgId,
+          residentId: resident._id,
+          period: data.period,
+          type: "monthly",
+        });
+        if (!invoice) {
+          const hostel = await Hostel.findById(hId).lean();
+          const dueAt = new Date(
+            Number(data.period.split("-")[0]),
+            Number(data.period.split("-")[1]) - 1,
+            hostel?.billingSettings.dueDay || 5
+          );
+          invoice = await Invoice.create({
+            orgId,
+            hostelId: hId,
+            residentId: resident._id,
+            invoiceNumber: generateDocNumber("INV", dueAt),
+            period: data.period,
+            type: "electricity",
+            lines: [
+              {
+                label: `Electricity (${data.period}) — ${batchId}`,
+                category: "electricity",
+                amountPaise: share.amountPaise,
+              },
+            ],
+            totalPaise: share.amountPaise,
+            paidPaise: 0,
+            dueAt,
+            status: "unpaid",
+          });
+          applied.push({ residentId: share.residentId, invoiceId: invoice._id.toString(), created: true });
+          continue;
+        }
+
+        const alreadyApplied = invoice.lines.some(
+          (line) => line.category === "electricity" && line.label.includes(batchId)
+        );
+        if (!alreadyApplied) {
+          invoice.lines.push({
+            label: `Electricity (${data.period}) — ${batchId}`,
+            category: "electricity",
+            amountPaise: share.amountPaise,
+          });
+          invoice.totalPaise = Math.max(0, invoice.totalPaise + share.amountPaise);
+          invoice.status =
+            invoice.paidPaise >= invoice.totalPaise + (invoice.lateFeePaise || 0)
+              ? "paid"
+              : invoice.paidPaise > 0
+                ? "partial"
+                : "unpaid";
+          await invoice.save();
+        }
+        applied.push({ residentId: share.residentId, invoiceId: invoice._id.toString(), created: false });
+      }
+    }
+
+    res.json({ period: data.period, totalPaise, split, applied, batchId: data.apply ? batchId : undefined });
+  })
+);
+
+/* Generate monthly invoices for a hostel/period (Owner & Accountant) */
+router.post(
+  "/invoices/generate",
+  requireRoles("owner", "accountant"),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      hostelId: z.string(),
+      period: z.string().regex(/^\d{4}-\d{2}$/),
+      preview: z.boolean().default(false),
+    });
+    const data = schema.parse(req.body);
+    const orgId = new Types.ObjectId(req.auth!.orgId!);
+    const hId = await assertHostelAccess(req, data.hostelId);
+    const result = await generateMonthlyInvoices({
+      orgId,
+      hostelId: hId,
+      period: data.period,
+      preview: data.preview,
+      actor: { userId: req.auth!.userId, name: req.auth!.name },
+    });
+    res.json(result);
   })
 );
 
@@ -680,6 +676,7 @@ router.post(
 /* BIL-3, BIL-4, BIL-6: List Payments / Receipts */
 router.get(
   "/payments",
+  requireRoles("owner", "accountant", "resident"),
   asyncHandler(async (req, res) => {
     const hostelId = req.query.hostelId as string | undefined;
     const filter = getOrgFilter(req, hostelId);
@@ -800,7 +797,8 @@ router.post(
       const inv = await Invoice.findById(alloc.invoiceId);
       if (inv) {
         inv.paidPaise = Math.max(0, inv.paidPaise - alloc.appliedPaise);
-        inv.status = inv.paidPaise >= inv.totalPaise ? "paid" : inv.paidPaise > 0 ? "partial" : "unpaid";
+        const totalDue = inv.totalPaise + (inv.lateFeePaise || 0);
+        inv.status = inv.paidPaise >= totalDue ? "paid" : inv.paidPaise > 0 ? "partial" : "unpaid";
         await inv.save();
       }
     }
@@ -897,10 +895,137 @@ router.post(
       res.status(404).json({ error: "Expense not found" });
       return;
     }
+    if (expense.status === "reversed") {
+      res.status(409).json({ error: "Expense is already reversed" });
+      return;
+    }
     expense.status = "reversed";
     expense.reversedReason = reason;
     await expense.save();
+
+    await logAudit({
+      orgId: expense.orgId,
+      userId: req.auth!.userId,
+      userName: req.auth!.name,
+      action: "EXPENSE_REVERSED",
+      entity: "expense",
+      entityId: expense._id.toString(),
+      after: { category: expense.category, amountPaise: expense.amountPaise, reason },
+    });
+
     res.json({ expense });
+  })
+);
+
+/* REP-2: Financial Reports (hostel + date range filters; plan-aware export flag) */
+router.get(
+  "/reports/financial",
+  requireRoles("owner", "accountant"),
+  asyncHandler(async (req, res) => {
+    const hostelId = req.query.hostelId as string | undefined;
+    const from = req.query.from as string | undefined;
+    const to = req.query.to as string | undefined;
+    const filter = getOrgFilter(req, hostelId);
+
+    const buildDateRange = (fromStr?: string, toStr?: string) => {
+      if (!fromStr && !toStr) return undefined;
+      const range: Record<string, Date> = {};
+      if (fromStr) range.$gte = new Date(fromStr);
+      if (toStr) {
+        const end = new Date(toStr);
+        end.setHours(23, 59, 59, 999);
+        range.$lte = end;
+      }
+      return range;
+    };
+
+    const dateRange = buildDateRange(from, to);
+
+    const invoiceFilter: Record<string, unknown> = { ...filter, status: { $ne: "reversed" } };
+    const paymentFilter: Record<string, unknown> = { ...filter, status: "captured" };
+    const expenseFilter: Record<string, unknown> = { ...filter, status: "recorded" };
+    if (dateRange) {
+      invoiceFilter.dueAt = dateRange;
+      paymentFilter.paidAt = dateRange;
+      expenseFilter.date = dateRange;
+    }
+
+    const [invoices, payments, expenses, deposits, org] = await Promise.all([
+      Invoice.find(invoiceFilter).populate("residentId", "name phone").populate("hostelId", "name code").sort({ dueAt: -1 }).lean(),
+      Payment.find(paymentFilter).populate("residentId", "name phone").populate("hostelId", "name code").sort({ paidAt: -1 }).lean(),
+      Expense.find(expenseFilter).populate("hostelId", "name code").sort({ date: -1 }).lean(),
+      Deposit.find(filter).populate("residentId", "name phone status").populate("hostelId", "name code").sort({ createdAt: -1 }).lean(),
+      (await import("../models")).Organisation.findById(req.auth!.orgId).populate("planId").lean(),
+    ]);
+
+    const planCode = ((org?.planId as unknown as { code?: string })?.code || "trial").toLowerCase();
+    const canExport = planCode !== "starter";
+
+    const totalBilledPaise = invoices.reduce((s, i) => s + i.totalPaise + (i.lateFeePaise || 0), 0);
+    const totalCollectedPaise = payments.reduce((s, p) => s + p.amountPaise, 0);
+    const totalDuesPaise = invoices.reduce(
+      (s, i) => s + Math.max(0, i.totalPaise + (i.lateFeePaise || 0) - i.paidPaise),
+      0
+    );
+    const totalExpensesPaise = expenses.reduce((s, e) => s + e.amountPaise, 0);
+    const totalDepositsHeldPaise = deposits
+      .filter((d) => d.status === "held")
+      .reduce((s, d) => s + d.heldPaise, 0);
+    const totalDepositsRefundedPaise = deposits
+      .filter((d) => d.status === "settled")
+      .reduce((s, d) => s + (d.refundedPaise || 0), 0);
+
+    const expensesByCategory: Record<string, number> = {};
+    for (const e of expenses) {
+      expensesByCategory[e.category] = (expensesByCategory[e.category] || 0) + e.amountPaise;
+    }
+
+    res.json({
+      filters: { hostelId: hostelId || null, from: from || null, to: to || null },
+      plan: { code: planCode, canExport },
+      summary: {
+        totalBilledPaise,
+        totalCollectedPaise,
+        totalDuesPaise,
+        totalExpensesPaise,
+        netOperatingPaise: totalCollectedPaise - totalExpensesPaise,
+        totalDepositsHeldPaise,
+        totalDepositsRefundedPaise,
+        collectionRate: totalBilledPaise > 0 ? Math.round((totalCollectedPaise / totalBilledPaise) * 100) : 0,
+      },
+      expensesByCategory,
+      invoices,
+      payments,
+      expenses,
+      deposits,
+    });
+  })
+);
+
+/* Billing reminders (scheduled; idempotent) */
+router.get(
+  "/reminders",
+  requireRoles("owner", "accountant", "warden"),
+  asyncHandler(async (req, res) => {
+    const hostelId = req.query.hostelId as string | undefined;
+    const filter = getOrgFilter(req, hostelId);
+    const reminders = await Reminder.find(filter)
+      .populate("residentId", "name phone email")
+      .populate("hostelId", "name code")
+      .populate("invoiceId", "invoiceNumber period totalPaise paidPaise status dueAt")
+      .sort({ createdAt: -1 })
+      .lean();
+    res.json({ reminders });
+  })
+);
+
+router.post(
+  "/billing/run-scheduled",
+  requireRoles("owner", "accountant"),
+  asyncHandler(async (_req, res) => {
+    const { runBillingScheduler } = await import("../services/billingScheduler");
+    const result = await runBillingScheduler(new Date());
+    res.json({ result });
   })
 );
 

@@ -3,6 +3,7 @@ import { assertRazorpayConfigured, env } from "./config/env";
 import { connectDB, disconnectDB } from "./config/db";
 import { connectRedis, disconnectRedis } from "./config/redis";
 import { createApp } from "./app";
+import { startBillingScheduler } from "./services/billingScheduler";
 
 const app = createApp();
 let httpServer: Server | null = null;
@@ -48,6 +49,7 @@ async function start(): Promise<void> {
     httpServer = app.listen(env.port, () => {
       console.log(`[api] Hostel Management API listening on http://localhost:${env.port}`);
     });
+    startBillingScheduler();
     process.on("SIGTERM", () => void shutdown("SIGTERM"));
     process.on("SIGINT", () => void shutdown("SIGINT"));
   } catch (error) {

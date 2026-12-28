@@ -15,7 +15,7 @@ import { createApp } from "../src/app";
 import { hashInviteToken } from "../src/routes/staff";
 import { Plan, Organisation, Hostel, User, StaffInvitation, Room, Bed } from "../src/models";
 import { signToken } from "../src/middleware/auth";
-import { captureSmsDeliveryForTests } from "../src/services/smsProvider";
+import { getCapturedEmailInvitationLinks, resetCapturedEmailInvitationLinks } from "../src/services/emailService";
 import { connectRedis, disconnectRedis, isRedisReady } from "../src/config/redis";
 import { getOtpService, resetOtpServiceForTests } from "../src/services/otpService";
 import Redis from "ioredis";
@@ -30,8 +30,14 @@ let hostelAId = "";
 let hostelBId = "";
 let ownerAId = "";
 let ownerAToken = "";
-let capturedInviteToken = "";
 let persistedInviteToken = "";
+
+function tokenFromInviteLink(link: string): string {
+  const url = new URL(link);
+  const token = url.searchParams.get("token");
+  assert.ok(token, "Invitation link must contain a token");
+  return token;
+}
 
 async function api(
   path: string,
@@ -159,10 +165,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
   });
 
   beforeEach(() => {
-    capturedInviteToken = "";
-    captureSmsDeliveryForTests((_phone, token) => {
-      capturedInviteToken = token;
-    });
+    resetCapturedEmailInvitationLinks();
   });
 
   afterEach(async () => {
@@ -355,7 +358,7 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
 
   /* ==================== Staff Invitation ==================== */
 
-  it("8. invites staff (Owner only) and sends SMS with token", async () => {
+  it("8. invites staff (Owner only) by email and persists the emailed token hash", async () => {
     const res = await api(
       "/api/staff/invite",
       {
@@ -374,13 +377,17 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.ok(res.data.invitation.id);
     assert.equal(res.data.invitation.email, "jane@example.com");
     assert.equal(res.data.invitation.role, "warden");
-    assert.ok(capturedInviteToken);
-    assert.equal(capturedInviteToken.length, 64);
-    persistedInviteToken = capturedInviteToken;
+
+    const links = getCapturedEmailInvitationLinks();
+    assert.equal(links.length, 1, "Expected exactly one invitation email");
+    const invitedToken = tokenFromInviteLink(links[0]);
+    persistedInviteToken = invitedToken;
 
     const invitation = await StaffInvitation.findById(res.data.invitation.id);
     assert.ok(invitation);
-    assert.equal(invitation.tokenHash, hashInviteToken(persistedInviteToken));
+    assert.equal(invitation.tokenHash, hashInviteToken(invitedToken));
+    assert.equal(invitation.deliveryChannels?.email?.sent, true);
+    assert.ok(invitation.deliveryChannels?.email?.messageId);
     assert.ok(invitation.expiresAt > new Date());
   });
 
@@ -419,6 +426,8 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.equal(res.data.invitations[0].email, "jane@example.com");
     assert.equal(res.data.invitations[0].token, undefined);
     assert.equal(res.data.invitations[0].tokenHash, undefined);
+    assert.equal(res.data.invitations[0].deliveryChannels?.email?.sent, true);
+    assert.ok(res.data.invitations[0].deliveryChannels?.email?.messageId);
   });
 
   it("11. accepts invitation (public endpoint, no auth)", async () => {
@@ -493,7 +502,8 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.equal(res.status, 404);
   });
 
-  it("14. resends invitation SMS (Owner only) and rotates token", async () => {
+  it("14. resend rotates token, invalidates the old link and accepts the new emailed link (Accountant login)", async () => {
+    const oldToken = "resend-token-123";
     const newInvite = await StaffInvitation.create({
       orgId: new Types.ObjectId(orgAId),
       hostelIds: [new Types.ObjectId(hostelAId)],
@@ -501,10 +511,17 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       phone: "9100000013",
       name: "Resend User",
       role: "accountant",
-      tokenHash: hashInviteToken("resend-token-123"),
+      tokenHash: hashInviteToken(oldToken),
       accepted: false,
       expiresAt: new Date(Date.now() + 7 * 86400000),
+      selectedChannels: ["email"],
+      deliveryChannels: {
+        email: { sent: true, sentAt: new Date() },
+      },
     });
+
+    const oldVerifyBefore = await api(`/api/staff/invite/verify?token=${encodeURIComponent(oldToken)}`);
+    assert.equal(oldVerifyBefore.status, 200);
 
     const res = await api(
       `/api/staff/invitations/${newInvite._id}/resend`,
@@ -514,10 +531,51 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
       }
     );
     assert.equal(res.status, 200);
-    assert.equal(res.data.message, "Invitation re-sent via SMS.");
-    assert.ok(capturedInviteToken && capturedInviteToken !== "resend-token-123");
+    assert.ok(res.data.message.includes("re-sent"));
+    assert.ok(res.data.deliveryChannels.email.success);
+
+    const links = getCapturedEmailInvitationLinks();
+    assert.ok(links.length >= 1, "Expected a resend email");
+    const newToken = tokenFromInviteLink(links[links.length - 1]);
+    assert.notEqual(newToken, oldToken);
+
     const updated = await StaffInvitation.findById(newInvite._id);
-    assert.equal(updated!.tokenHash, hashInviteToken(capturedInviteToken));
+    assert.ok(updated!.deliveryChannels?.email?.sent);
+    assert.equal(updated!.tokenHash, hashInviteToken(newToken));
+
+    const oldVerifyAfter = await api(`/api/staff/invite/verify?token=${encodeURIComponent(oldToken)}`);
+    assert.equal(oldVerifyAfter.status, 404);
+    assert.equal(oldVerifyAfter.data.code, "INVITATION_NOT_FOUND");
+
+    const newVerify = await api(`/api/staff/invite/verify?token=${encodeURIComponent(newToken)}`);
+    assert.equal(newVerify.status, 200);
+    assert.equal(newVerify.data.invitation.email, "resend@example.com");
+
+    const oldAccept = await api("/api/staff/invite/accept", {
+      method: "POST",
+      body: { token: oldToken, password: "ResendPass123" },
+    });
+    assert.equal(oldAccept.status, 404);
+    assert.equal(oldAccept.data.code, "INVITATION_NOT_FOUND");
+
+    const newAccept = await api("/api/staff/invite/accept", {
+      method: "POST",
+      body: { token: newToken, password: "ResendPass123" },
+    });
+    assert.equal(newAccept.status, 201);
+    assert.equal(newAccept.data.user.role, "accountant");
+    assert.equal(newAccept.data.user.phone, "9100000013");
+
+    const accepted = await StaffInvitation.findById(newInvite._id);
+    assert.ok(accepted!.accepted);
+    assert.ok(accepted!.usedAt);
+
+    const loginRes = await api("/api/auth/login", {
+      method: "POST",
+      body: { phone: "9100000013", password: "ResendPass123" },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.user.role, "accountant");
   });
 
   it("15. revokes invitation (Owner only) and rejects invalid/cross-org IDs", async () => {
@@ -1061,5 +1119,68 @@ describe("Phase 1C – Hostel Management, Staff Invitation and RBAC", () => {
     assert.equal(rejected.length, 4);
     const dbCount = await Hostel.countDocuments({ orgId: raceOrg._id, deleted: false });
     assert.equal(dbCount, 1);
+  });
+
+  it("31. persists failed delivery channels with errors and reports them as not sent", async () => {
+    const failed = await StaffInvitation.create({
+      orgId: new Types.ObjectId(orgAId),
+      hostelIds: [new Types.ObjectId(hostelAId)],
+      email: "failed-delivery@example.com",
+      phone: "9100000040",
+      name: "Failed Delivery User",
+      role: "guard",
+      tokenHash: hashInviteToken("failed-delivery-token"),
+      accepted: false,
+      expiresAt: new Date(Date.now() + 7 * 86400000),
+      selectedChannels: ["email", "whatsapp"],
+      deliveryChannels: {
+        email: { sent: false, error: "SMTP not configured" },
+        whatsapp: { sent: false, error: "WhatsApp credentials not configured" },
+      },
+    });
+
+    const res = await api("/api/staff/invitations", { token: ownerAToken });
+    assert.equal(res.status, 200);
+    const listed = res.data.invitations.find((i: any) => i._id === failed._id.toString());
+    assert.ok(listed, "Failed invitation should be listed");
+    assert.equal(listed.deliveryChannels.email.sent, false);
+    assert.equal(listed.deliveryChannels.email.error, "SMTP not configured");
+    assert.equal(listed.deliveryChannels.whatsapp.sent, false);
+    assert.equal(listed.deliveryChannels.whatsapp.error, "WhatsApp credentials not configured");
+    assert.equal(listed.token, undefined);
+    assert.equal(listed.tokenHash, undefined);
+  });
+
+  it("32. rejects a stale token after resend with a distinct code and creates no user", async () => {
+    const staleToken = "stale-token-123";
+    const invitation = await StaffInvitation.create({
+      orgId: new Types.ObjectId(orgAId),
+      hostelIds: [new Types.ObjectId(hostelAId)],
+      email: "stale-link@example.com",
+      phone: "9100000041",
+      name: "Stale Link User",
+      role: "guard",
+      tokenHash: hashInviteToken(staleToken),
+      accepted: false,
+      expiresAt: new Date(Date.now() + 7 * 86400000),
+      selectedChannels: ["email"],
+      deliveryChannels: {
+        email: { sent: true, sentAt: new Date() },
+      },
+    });
+
+    const resend = await api(`/api/staff/invitations/${invitation._id}/resend`, {
+      method: "POST",
+      token: ownerAToken,
+    });
+    assert.equal(resend.status, 200);
+
+    const accept = await api("/api/staff/invite/accept", {
+      method: "POST",
+      body: { token: staleToken, password: "StalePass123" },
+    });
+    assert.equal(accept.status, 404);
+    assert.equal(accept.data.code, "INVITATION_NOT_FOUND");
+    assert.equal(await User.countDocuments({ phone: "9100000041" }), 0);
   });
 });
